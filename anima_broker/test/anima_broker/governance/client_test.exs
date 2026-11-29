@@ -272,6 +272,41 @@ defmodule AnimaBroker.Governance.ClientTest do
     assert state.blocked_until_ms > System.monotonic_time(:millisecond)
   end
 
+  test "AGENT_PAUSED inside a success:true REST envelope is a pause, not a breaker trip" do
+    # The shape UNITARES's REST route actually emits: the tool's
+    # error_response is the `result` of a success:true envelope.
+    me = self()
+
+    http_post = fn _url, body, _headers, _timeout ->
+      case body["name"] do
+        "onboard" ->
+          ok_envelope(@onboard_result)
+
+        "process_agent_update" ->
+          send(me, :checkin_attempt)
+
+          ok_envelope(%{
+            "success" => false,
+            "error_code" => "AGENT_PAUSED",
+            "error" => "Agent is paused - check-ins and new shared-memory entries are refused"
+          })
+
+        "identity" ->
+          ok_envelope(@onboard_result)
+      end
+    end
+
+    %{pid: pid} = start_client(http_post)
+    wait_until(fn -> :sys.get_state(pid).identity != nil end)
+
+    send(pid, :checkin)
+    assert_receive :checkin_attempt, 2_000
+
+    wait_until(fn -> get_in(Store.snapshot(), ["governance", "action"]) == "pause" end)
+    assert :sys.get_state(pid).failures == 0
+    assert Map.fetch!(Store.snapshot()["governance"], "margin") == nil
+  end
+
   test "AGENT_PAUSED is recorded as a pause decision, not a breaker trip" do
     me = self()
 

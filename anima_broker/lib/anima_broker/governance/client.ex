@@ -618,9 +618,19 @@ defmodule AnimaBroker.Governance.Client do
       {:ok, %{"success" => true, "result" => result}} ->
         result = normalize_result(result)
 
-        case refusal_hint(result) do
-          nil -> {:ok, result}
-          hint -> {:error, {:identity_refused, hint}}
+        case result do
+          # UNITARES's REST route wraps the tool's error_response inside the
+          # result of a success:true envelope (_build_http_tool_response), so
+          # a real pause arrives here, not as the outer shape below. Without
+          # this clause it fell to "no action" and tripped the breaker.
+          %{"success" => false, "error_code" => "AGENT_PAUSED"} = err ->
+            {:error, {:agent_paused, err["error"] || err["detail"]}}
+
+          _ ->
+            case refusal_hint(result) do
+              nil -> {:ok, result}
+              hint -> {:error, {:identity_refused, hint}}
+            end
         end
 
       {:ok, %{"success" => false, "error_code" => "AGENT_PAUSED"} = err} ->
