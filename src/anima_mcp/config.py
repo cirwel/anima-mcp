@@ -11,6 +11,7 @@ Adapts to:
 """
 
 import json
+import math
 import os
 import sys
 import uuid
@@ -192,9 +193,24 @@ class NervousSystemCalibration:
         if not (0 <= self.neural_weight <= 1) or not (0 <= self.physical_weight <= 1):
             return False, "neural_weight and physical_weight must be 0-1"
         
-        # Check weights sum to ~1.0 (allow some tolerance)
-        for weight_dict in [self.warmth_weights, self.clarity_weights, 
-                           self.stability_weights, self.presence_weights]:
+        # Check component weights are finite non-negative and sum to ~1.0
+        for dict_name, weight_dict in [
+            ("warmth_weights", self.warmth_weights),
+            ("clarity_weights", self.clarity_weights),
+            ("stability_weights", self.stability_weights),
+            ("presence_weights", self.presence_weights),
+        ]:
+            for key, weight in weight_dict.items():
+                if (
+                    isinstance(weight, bool)
+                    or not isinstance(weight, (int, float))
+                    or not math.isfinite(float(weight))
+                    or weight < 0
+                ):
+                    return (
+                        False,
+                        f"{dict_name}[{key!r}] must be finite and non-negative, got {weight!r}",
+                    )
             total = sum(weight_dict.values())
             if not (0.9 <= total <= 1.1):  # Allow 10% tolerance
                 return False, f"Weights should sum to ~1.0, got {total}"

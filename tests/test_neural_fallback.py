@@ -159,3 +159,93 @@ def test_nonzero_override_keeps_the_fallback(monkeypatch):
     banded = _sense_presence(_physical(eeg_gamma_power=1.0), weighted)
     assert calls, "non-zero neural weight should still consult the fallback"
     assert with_fallback == banded
+
+
+def test_stability_retains_present_half_when_only_one_band_is_missing(
+    singleton_forbidden,
+):
+    """When only theta or only delta is missing, penalize the missing half at
+    groundedness 0 while retaining the observed half without calling the singleton."""
+    delta_only = _sense_stability(
+        _physical(eeg_delta_power=1.0, eeg_theta_power=None),
+        CAL,
+        frozen_channel_count=0,
+    )
+    delta_with_zero_theta = _sense_stability(
+        _physical(eeg_delta_power=1.0, eeg_theta_power=0.0),
+        CAL,
+        frozen_channel_count=0,
+    )
+    both_missing = _sense_stability(_physical(), CAL, frozen_channel_count=0)
+    assert singleton_forbidden == []
+    assert delta_only == delta_with_zero_theta
+    assert delta_only > both_missing
+
+
+def test_nonzero_override_without_cpu_percent_fails_toward_unknown(
+    singleton_forbidden,
+):
+    """If both bands and cpu_percent are missing under a positive neural weight,
+    do not fabricate idle cpu_percent=0 (which would report alpha=1.0 / gamma=0.0)."""
+    no_cpu = SensorReadings(
+        timestamp=1_000_000.0,
+        cpu_temp_c=55.0,
+        ambient_temp_c=26.0,
+        humidity_pct=30.0,
+        light_lux=100.0,
+        pressure_hpa=820.0,
+        cpu_percent=None,
+        memory_percent=20.0,
+        disk_percent=60.0,
+    )
+    clarity_cal = NervousSystemCalibration(
+        clarity_weights={
+            "prediction_accuracy": 0.0,
+            "neural": 1.0,
+            "sensor_coverage": 0.0,
+            "world_light": 0.0,
+        }
+    )
+    attribution: dict = {}
+    val = _sense_clarity(
+        no_cpu,
+        clarity_cal,
+        prediction_accuracy=None,
+        frozen_channel_count=0,
+        external_light_lux=None,
+        attribution=attribution,
+    )
+    # Neutral 0.5 when no available components remain, never fabricated 1.0
+    assert val == 0.5
+    alpha = attribution["components"]["computational_alpha"]
+    assert alpha["available"] is False
+    assert alpha["source"] == "computational_alpha_unavailable"
+    assert alpha["configured_weight"] == 1.0
+
+    presence_cal = NervousSystemCalibration(
+        presence_weights={"disk": 0.3, "memory": 0.3, "cpu": 0.2, "neural": 0.2}
+    )
+    pres_missing_cpu = _sense_presence(no_cpu, presence_cal)
+    pres_idle_gamma = _sense_presence(
+        SensorReadings(**{**no_cpu.__dict__, "eeg_gamma_power": 0.0}),
+        presence_cal,
+    )
+    assert pres_missing_cpu < pres_idle_gamma
+    assert singleton_forbidden == []
+
+
+def test_negative_component_weights_rejected_and_clamped(singleton_forbidden):
+    """Negative component weights fail calibration validation and clamp to 0.0
+    so missing vs present bands cannot flip sign or denominator."""
+    bad = NervousSystemCalibration(
+        presence_weights={"disk": 0.4, "memory": 0.4, "cpu": 0.3, "neural": -0.1}
+    )
+    valid, err = bad.validate()
+    assert valid is False
+    assert err is not None and "presence_weights" in err
+
+    bare = _physical()
+    banded = _physical(eeg_gamma_power=0.8)
+    assert _sense_presence(bare, bad) == _sense_presence(banded, bad)
+    assert singleton_forbidden == []
+
