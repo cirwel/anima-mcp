@@ -1060,6 +1060,17 @@ the raw minimum over 90 days is 0.568, and temperament is narrower still.
 (between p05 and p25), so temperament may or may not. The light question is
 answered in the Light Sensor section above.
 
+### Self-Relative Sensor Residuals (`#79`, `#175`)
+
+`SensorResidualTracker` (`sensor_residuals.py`, persisted in `~/.anima/sensor_residuals.json` by the broker only; `anima.py` never imports it) tracks Welford-then-EW baselines (`DEFAULT_MIN_SAMPLES = 43,200` / ~24h diurnal warm-up, `DEFAULT_WINDOW_SAMPLES = 302,400` / ~7d horizon at 2s broker ticks) with a 60-tick deferred identical-value frozen guard on physical I2C channels.
+
+- **Explicit operator cutover & self-gating latch (`ANIMA_SENSOR_RESIDUALS_MODE`, default `"shadow"`):** Defaults to `"shadow"` (`authority: "shadow_observation_only"`, `moves_no_gate: true`) so deploys and restores where `anima.env` has not opted in never change sensing silently. Setting `ANIMA_SENSOR_RESIDUALS_MODE=auto` in `~/.anima/anima.env` promotes and latches Stage 2 (`authority: "broker_self_relative_residuals"`, `moves_no_gate: false`) once `observed_ticks >= 345,600`, `ambient_temp_c` and simultaneous 3-of-4 Stage-2 stability channels have `>= 302,400` warm ticks with non-degenerate variance (`> 1e-6`), and paired correlations vs smoothed legacy anima align (`warmth r > 0`, `stability r < 0`). `"stage2"` forces Stage 2 immediately (including during warmup); setting `"shadow"` and restarting `anima-broker` rolls back cleanly without resetting baselines.
+- **Stage-2 sensing (`anima.py` when broker/SHM supplies `sensor_residuals`):**
+  - `warmth`: maps environmental `z(ambient_temp_c)` directly via `0.5 + 0.5 * tanh(z / 3.0)` (`cpu_temp_c - ambient_temp_c` is excluded from warmth because fan-regulated CPU heat gives `r(amb, cpu-amb) = -0.76`, which would cancel room temperature; 90d smoothed replay `n=18,050`: p05 `0.261`, p50 `0.455` vs legacy `0.463`, p95 `0.762`, sd `0.1506`, `r(amb) = +0.714`, `r(cpu%) = +0.027`). Non-warm `ambient_temp_c` fails toward neutral `0.5`.
+  - `stability`: replaces hand-set humidity/pressure ideals and constant-offset raw memory/theta+delta levels with per-channel `min(1, |z| / 3.0)` on `humidity_pct`, `memory_percent` (`min_sigma=1.0%` retained intentionally so ~0.8% normal RSS breathing stays `<1σ`), `pressure_hpa`, and I/O-wait `eeg_theta_power` (`eeg_delta_power` omitted to avoid CPU/thermal aliasing), alongside `missing_sensors` (90d replay `n=13,973`: p05 `0.703`, p50 `0.864` matching `1 - hop('Lumen').s_setpoint = 0.870`, p95 `0.947`, sd `0.0800` vs legacy `0.0413`; drivers `r(|z_hum|)=-0.685`, `r(|z_mem|)=-0.531`, `r(|z_prs|)=-0.529`, `r(|z_theta|)=-0.340`). Non-warm residual channels score neutral `0.5` uncertainty without double-counting `missing_sensors` (Invariant 2).
+  - **Hardware safety bounds (`#79` item 3, enforced both pre- and post-`MoodMomentum`):** `cpu_temp_c >= 80°C` or `ambient_temp_c >= 45°C` floors `warmth >= 0.85`; `ambient_temp_c <= 10°C` caps `warmth <= 0.20`; `memory_percent` ramps instability continuously from `0.0` at `85%` to `1.0` at `95%`; `throttled_now` / `undervoltage_now` caps `stability <= 0.25`.
+  - Online correlations in `sensor_residuals.json` continue comparing residual z-scores against a parallel smoothed legacy `Anima` reference in `stable_creature.py`, and `display_loop.py` forwards Stage-2 SHM residuals to the server's raw tension tracker.
+
 ## Identity, Continuity, and Control
 
 **Visitor attribution — a channel is not a person.** `normalize_visitor_identity()`

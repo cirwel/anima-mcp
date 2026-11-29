@@ -14,7 +14,7 @@ The creature knows "I feel warm" not "E=0.4"
 import math
 from copy import copy, deepcopy
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, TYPE_CHECKING
+from typing import Any, Dict, Mapping, Optional, TYPE_CHECKING
 from .sensors.base import SensorReadings
 from .config import get_calibration, NervousSystemCalibration
 from .computational_neural import get_computational_neural_state
@@ -25,7 +25,22 @@ if TYPE_CHECKING:
 
 _PREDICTION_ACCURACY_UNSET = object()
 _EXTERNAL_LIGHT_UNSET = object()
+_SENSOR_RESIDUALS_UNSET = object()
 CLARITY_ATTRIBUTION_SCHEMA = "anima.clarity_attribution.v1"
+
+# Absolute physical hardware safety thresholds (#79 item 3) — protect against
+# sustained hardware/environmental danger that a self-relative baseline would
+# otherwise slowly normalize over its 7-day window.
+_CPU_THERMAL_THROTTLE_C = 80.0
+_AMBIENT_TEMP_STRESS_MAX_C = 45.0
+_AMBIENT_TEMP_STRESS_MIN_C = 10.0
+_WARMTH_SAFETY_OVERHEAT_FLOOR = 0.85
+_WARMTH_SAFETY_COLD_CEILING = 0.20
+_MEMORY_SAFETY_START_PCT = 85.0
+_MEMORY_SAFETY_FULL_PCT = 95.0
+_STABILITY_THROTTLED_CAP = 0.25
+_RESIDUAL_Z_SATURATION = 3.0
+_WARMTH_TANH_Z_SCALE = 3.0
 
 # Emit an extreme-state diagnostic only when a dimension crosses a band.  The
 # old per-sample print turned a persistent, inspectable state into hundreds of
@@ -243,6 +258,9 @@ def sense_self(
     salience_weights: Optional[Dict[str, float]] = None,
     prediction_accuracy: Any = _PREDICTION_ACCURACY_UNSET,
     external_light_lux: Any = _EXTERNAL_LIGHT_UNSET,
+    sensor_residuals: Any = _SENSOR_RESIDUALS_UNSET,
+    *,
+    neural_fallback: Any = None,
 ) -> Anima:
     """
     The creature senses itself.
@@ -264,6 +282,9 @@ def sense_self(
             Passing ``None`` means attribution is not ready, so light is omitted
             from clarity. Omitting the argument preserves raw-lux compatibility
             for callers that do not yet carry attribution provenance.
+        sensor_residuals: Stage-2 self-relative residual snapshot from the body
+            broker (#79, #175). Passing ``None`` fails toward unknown; omitting
+            it preserves legacy range/ideal compatibility for stateless callers.
     """
     if calibration is None:
         calibration = get_calibration()
@@ -272,12 +293,14 @@ def sense_self(
         calibration = _apply_drift_to_calibration(calibration, drift_midpoints)
 
     frozen_channel_count = _frozen_channel_count(readings)
-    neural_fallback = _make_neural_fallback_resolver(readings)
+    if neural_fallback is None:
+        neural_fallback = _make_neural_fallback_resolver(readings)
     warmth = _sense_warmth(
         readings,
         calibration,
         salience_weights=salience_weights,
         neural_fallback=neural_fallback,
+        sensor_residuals=sensor_residuals,
     )
     clarity_attribution: Dict[str, Any] = {}
     clarity = _sense_clarity(
@@ -295,6 +318,7 @@ def sense_self(
         calibration,
         salience_weights=salience_weights,
         frozen_channel_count=frozen_channel_count,
+        sensor_residuals=sensor_residuals,
     )
     presence = _sense_presence(
         readings,
@@ -340,6 +364,7 @@ def sense_self_with_memory(
     salience_weights: Optional[Dict[str, float]] = None,
     prediction_accuracy: Any = _PREDICTION_ACCURACY_UNSET,
     external_light_lux: Any = _EXTERNAL_LIGHT_UNSET,
+    sensor_residuals: Any = _SENSOR_RESIDUALS_UNSET,
 ) -> Anima:
     """
     The creature senses itself, informed by memory and exploration.
@@ -368,6 +393,7 @@ def sense_self_with_memory(
             ``None`` deliberately represents insufficient owner data.
         external_light_lux: Gated external-light residual. Explicit ``None``
             means unknown and removes the light contribution from clarity.
+        sensor_residuals: Stage-2 self-relative residual snapshot (#79, #175).
 
     Returns:
         Anima with potential anticipation influence and exploration
@@ -388,6 +414,7 @@ def sense_self_with_memory(
         calibration,
         salience_weights=salience_weights,
         neural_fallback=neural_fallback,
+        sensor_residuals=sensor_residuals,
     )
     clarity_attribution: Dict[str, Any] = {}
     raw_clarity = _sense_clarity(
@@ -405,6 +432,7 @@ def sense_self_with_memory(
         calibration,
         salience_weights=salience_weights,
         frozen_channel_count=frozen_channel_count,
+        sensor_residuals=sensor_residuals,
     )
     raw_presence = _sense_presence(
         readings,
@@ -590,49 +618,140 @@ def _make_neural_fallback_resolver(r: SensorReadings):
     return _resolve
 
 
+def _finite_scalar(value: Any) -> Optional[float]:
+    """Return finite float when numeric and non-bool, else None."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(numeric):
+        return None
+    return numeric
+
+
+def _nonneg_salience(salience: Mapping[str, Any], key: str) -> float:
+    """Return finite non-negative salience multiplier, defaulting to 1.0."""
+    val = _finite_scalar(salience.get(key, 1.0))
+    if val is None or val < 0.0:
+        return 1.0
+    return val
+
+
+def _extract_residual_channel(
+    sensor_residuals: Any, channel_name: str
+) -> tuple[Optional[str], Optional[float]]:
+    """Extract (status, finite_z) for one channel from a broker residual snapshot."""
+    if not isinstance(sensor_residuals, Mapping):
+        return None, None
+    channels = sensor_residuals.get("channels")
+    if not isinstance(channels, Mapping):
+        return None, None
+    entry = channels.get(channel_name)
+    if not isinstance(entry, Mapping):
+        return None, None
+    raw_status = entry.get("status")
+    status = raw_status if isinstance(raw_status, str) else None
+    z_val = _finite_scalar(entry.get("z"))
+    return status, z_val
+
+
+def _apply_warmth_safety_bounds(warmth: float, r: SensorReadings) -> float:
+    """Apply absolute physical thermal safety bounds (#79 item 3)."""
+    amb_c = _finite_scalar(r.ambient_temp_c)
+    cpu_c = _finite_scalar(r.cpu_temp_c)
+    if amb_c is not None and amb_c <= _AMBIENT_TEMP_STRESS_MIN_C:
+        warmth = min(warmth, _WARMTH_SAFETY_COLD_CEILING)
+    if (
+        (cpu_c is not None and cpu_c >= _CPU_THERMAL_THROTTLE_C)
+        or (amb_c is not None and amb_c >= _AMBIENT_TEMP_STRESS_MAX_C)
+    ):
+        warmth = max(warmth, _WARMTH_SAFETY_OVERHEAT_FLOOR)
+    return max(0.0, min(1.0, warmth))
+
+
+def apply_stage2_hardware_safety(anima: Anima, r: SensorReadings) -> Anima:
+    """Enforce acute Stage-2 hardware/thermal bounds on published Anima after smoothing."""
+    safe_warmth = round(_apply_warmth_safety_bounds(anima.warmth, r), 3)
+    safe_stability = anima.stability
+    if r.throttled_now is True or r.undervoltage_now is True:
+        safe_stability = round(min(safe_stability, _STABILITY_THROTTLED_CAP), 3)
+    if safe_warmth == anima.warmth and safe_stability == anima.stability:
+        return anima
+    return Anima(
+        warmth=safe_warmth,
+        clarity=anima.clarity,
+        stability=safe_stability,
+        presence=anima.presence,
+        readings=anima.readings,
+        anticipation=anima.anticipation,
+        is_anticipating=anima.is_anticipating,
+        clarity_attribution=anima.clarity_attribution,
+    )
+
+
 def _sense_warmth(
     r: SensorReadings,
     cal: NervousSystemCalibration,
     *,
     salience_weights: Optional[Dict[str, float]] = None,
     neural_fallback: Any = None,
+    sensor_residuals: Any = _SENSOR_RESIDUALS_UNSET,
 ) -> float:
     """
     How warm does the creature feel?
 
     Sources:
-    - CPU temperature (internal body heat)
-    - Ambient temperature (environmental warmth)
-    - Optional computational activity view (disabled by default calibration)
-
-    Note: CPU usage removed - a resting creature in a warm room should feel
-    comfortable, not cold. Warmth is about thermal state, not busy-ness.
+    - Stage-2 broker path (`sensor_residuals` supplied): environmental
+      self-relative `z(ambient_temp_c)` mapped via `0.5 + 0.5 * tanh(z / 3.0)`
+      (de-aliased from regulated CPU silicon heat, #79) plus physical thermal
+      safety bounds (`cpu_temp_c >= 80°C`, `ambient_temp_c >= 45°C` / `<= 10°C`).
+    - Legacy stateless path (`sensor_residuals` omitted): calibrated CPU and
+      ambient temperature ranges.
+    - Optional computational activity view (disabled by default calibration).
     """
     salience = salience_weights or {}
     components = []
     weights = []
 
-    # CPU temp: calibrated range -> 0-1 (internal body heat)
-    if r.cpu_temp_c is not None:
-        temp_range = cal.cpu_temp_max - cal.cpu_temp_min
-        if temp_range > 0:
-            cpu_warmth = (r.cpu_temp_c - cal.cpu_temp_min) / temp_range
-            cpu_warmth = max(0, min(1, cpu_warmth))
-            cpu_warmth *= salience.get("cpu_temp", 1.0)
-            cpu_warmth = max(0, min(1, cpu_warmth))
-            components.append(cpu_warmth)
-            weights.append(_nonneg_weight(cal.warmth_weights, "cpu_temp", 0.35))
+    if sensor_residuals is _SENSOR_RESIDUALS_UNSET:
+        # Legacy stateless path: calibrated range -> 0-1
+        if r.cpu_temp_c is not None:
+            temp_range = cal.cpu_temp_max - cal.cpu_temp_min
+            if temp_range > 0:
+                cpu_warmth = (r.cpu_temp_c - cal.cpu_temp_min) / temp_range
+                cpu_warmth = max(0, min(1, cpu_warmth))
+                cpu_warmth *= _nonneg_salience(salience, "cpu_temp")
+                cpu_warmth = max(0, min(1, cpu_warmth))
+                components.append(cpu_warmth)
+                weights.append(_nonneg_weight(cal.warmth_weights, "cpu_temp", 0.35))
 
-    # Ambient temp: calibrated range -> 0-1 (environmental warmth)
-    if r.ambient_temp_c is not None:
-        temp_range = cal.ambient_temp_max - cal.ambient_temp_min
-        if temp_range > 0:
-            ambient_warmth = (r.ambient_temp_c - cal.ambient_temp_min) / temp_range
-            ambient_warmth = max(0, min(1, ambient_warmth))
-            ambient_warmth *= salience.get("ambient_temp", 1.0)
-            ambient_warmth = max(0, min(1, ambient_warmth))
-            components.append(ambient_warmth)
-            weights.append(_nonneg_weight(cal.warmth_weights, "ambient_temp", 0.45))
+        if r.ambient_temp_c is not None:
+            temp_range = cal.ambient_temp_max - cal.ambient_temp_min
+            if temp_range > 0:
+                ambient_warmth = (r.ambient_temp_c - cal.ambient_temp_min) / temp_range
+                ambient_warmth = max(0, min(1, ambient_warmth))
+                ambient_warmth *= _nonneg_salience(salience, "ambient_temp")
+                ambient_warmth = max(0, min(1, ambient_warmth))
+                components.append(ambient_warmth)
+                weights.append(_nonneg_weight(cal.warmth_weights, "ambient_temp", 0.45))
+    else:
+        # Stage-2 self-relative environmental warmth (#79): uses ambient_temp_c
+        # directly rather than blending z(cpu_temp_c - ambient_temp_c), which on
+        # fan-regulated hardware (r(amb, cpu-amb) = -0.76) cancels room temperature
+        # and tracks CPU silicon heat instead. CPU overheating still triggers the
+        # >=80°C hardware safety floor below.
+        w_thermal = (
+            _nonneg_weight(cal.warmth_weights, "ambient_temp", 0.45)
+            + _nonneg_weight(cal.warmth_weights, "cpu_temp", 0.35)
+        )
+        amb_status, z_amb = _extract_residual_channel(sensor_residuals, "ambient_temp_c")
+        if amb_status == "warm" and z_amb is not None and w_thermal > 0.0:
+            z_eff = z_amb * _nonneg_salience(salience, "ambient_temp")
+            thermal_warmth = 0.5 + 0.5 * math.tanh(z_eff / _WARMTH_TANH_Z_SCALE)
+            components.append(thermal_warmth)
+            weights.append(w_thermal)
 
     # Legacy-named beta/gamma computational views. This contribution is
     # disabled by default calibration to avoid counting CPU activity twice.
@@ -652,14 +771,16 @@ def _sense_warmth(
             components.append((neural.beta + neural.gamma) / 2)
             weights.append(neural_weight)
 
-    if not components:
-        return 0.5
-
     total_weight = sum(weights)
-    if total_weight == 0:
-        return 0.5
-    
-    return round(sum(c * w for c, w in zip(components, weights)) / total_weight, 3)
+    if not components or total_weight == 0:
+        warmth = 0.5
+    else:
+        warmth = sum(c * w for c, w in zip(components, weights)) / total_weight
+
+    if sensor_residuals is not _SENSOR_RESIDUALS_UNSET:
+        warmth = _apply_warmth_safety_bounds(warmth, r)
+
+    return round(max(0.0, min(1.0, warmth)), 3)
 
 
 # Per-channel liveness. A channel is "frozen" when it has returned the exact
@@ -961,12 +1082,33 @@ def _sense_clarity(
     return round(value, 3)
 
 
+def _residual_channel_instability(
+    sensor_residuals: Any,
+    channel_name: str,
+    *,
+    salience_mult: float = 1.0,
+) -> float:
+    """Map one residual channel to [0, 1] instability (Invariant 1 & 2).
+
+    - ``warm`` with finite ``z``: ``min(1.0, (min(1.0, |z| / 3.0)) * salience)``
+    - ``warming`` / ``missing`` / ``frozen`` / unavailable: ``0.5`` neutral
+      uncertainty (never ``0.0`` calm; physical sensor loss is already counted
+      once in ``missing_sensors`` without double-counting as full chaos).
+    """
+    status, z_val = _extract_residual_channel(sensor_residuals, channel_name)
+    if status == "warm" and z_val is not None:
+        base = min(1.0, abs(z_val) / _RESIDUAL_Z_SATURATION)
+        return min(1.0, base * salience_mult)
+    return 0.5
+
+
 def _sense_stability(
     r: SensorReadings,
     cal: NervousSystemCalibration,
     *,
     salience_weights: Optional[Dict[str, float]] = None,
     frozen_channel_count: Optional[int] = None,
+    sensor_residuals: Any = _SENSOR_RESIDUALS_UNSET,
 ) -> float:
     """
     How stable/ordered does the environment feel?
@@ -974,32 +1116,16 @@ def _sense_stability(
     This is inverse of entropy - high stability = low chaos.
 
     Sources:
-    - Humidity near ideal (calibrated)
-    - Memory headroom
-    - Complete sensor data
-    - Barometric pressure stability (deviations from local normal)
-    - Theta/delta computational I/O and CPU/thermal-stability views
+    - Stage-2 broker path (`sensor_residuals` supplied): self-relative |z|
+      deviations on humidity, memory_percent, pressure, and I/O-wait theta
+      (`eeg_delta_power` omitted to avoid CPU/thermal aliasing, #175), plus
+      missing/frozen sensor count and hardware safety floors (#79 item 3).
+    - Legacy stateless path (`sensor_residuals` omitted): calibrated humidity
+      and pressure ideals, raw memory fraction, missing sensors, and theta/delta.
     """
     salience = salience_weights or {}
     instability = 0.0
     count = 0
-
-    # Humidity deviation from ideal (calibrated)
-    if r.humidity_pct is not None:
-        humidity_weight = _nonneg_weight(cal.stability_weights, "humidity_dev", 0.25)
-        humidity_dev = abs(r.humidity_pct - cal.humidity_ideal) / max(1, cal.humidity_ideal)
-        humidity_result = min(1, humidity_dev) * salience.get("humidity", 1.0)
-        humidity_result = min(1, humidity_result)
-        instability += humidity_result * humidity_weight
-        count += humidity_weight
-
-    # Memory pressure = instability
-    if r.memory_percent is not None:
-        memory_weight = _nonneg_weight(cal.stability_weights, "memory", 0.3)
-        memory_result = (r.memory_percent / 100) * salience.get("memory", 1.0)
-        memory_result = min(1, memory_result)
-        instability += memory_result * memory_weight
-        count += memory_weight
 
     # Missing sensors = uncertainty. A frozen channel counts as missing: it is
     # present in the payload and contributing nothing, which is strictly worse
@@ -1016,41 +1142,98 @@ def _sense_stability(
     instability += (missing / 5) * missing_weight
     count += missing_weight
 
-    # Barometric pressure: deviations from local normal indicate instability
-    # Uses calibrated pressure_ideal (learned or configured for location)
-    if r.pressure_hpa is not None:
+    if sensor_residuals is _SENSOR_RESIDUALS_UNSET:
+        # Legacy stateless path
+        if r.humidity_pct is not None:
+            humidity_weight = _nonneg_weight(cal.stability_weights, "humidity_dev", 0.25)
+            humidity_dev = abs(r.humidity_pct - cal.humidity_ideal) / max(1, cal.humidity_ideal)
+            humidity_result = min(1, humidity_dev) * _nonneg_salience(salience, "humidity")
+            humidity_result = min(1, humidity_result)
+            instability += humidity_result * humidity_weight
+            count += humidity_weight
+
+        if r.memory_percent is not None:
+            memory_weight = _nonneg_weight(cal.stability_weights, "memory", 0.3)
+            memory_result = (r.memory_percent / 100) * _nonneg_salience(salience, "memory")
+            memory_result = min(1, memory_result)
+            instability += memory_result * memory_weight
+            count += memory_weight
+
+        if r.pressure_hpa is not None:
+            pressure_weight = _nonneg_weight(cal.stability_weights, "pressure_dev", 0.15)
+            pressure_range = 20.0
+            pressure_dev = abs(r.pressure_hpa - cal.pressure_ideal) / pressure_range
+            pressure_dev = min(1, pressure_dev) * _nonneg_salience(salience, "pressure")
+            pressure_dev = min(1, pressure_dev)
+            instability += pressure_dev * pressure_weight
+            count += pressure_weight
+
+        neural_weight = _nonneg_weight(cal.stability_weights, "neural", 0.1)
+        theta_val = _finite_unit_band(r.eeg_theta_power)
+        delta_val = _finite_unit_band(r.eeg_delta_power)
+        theta_grounded = theta_val if theta_val is not None else 0.0
+        delta_grounded = delta_val if delta_val is not None else 0.0
+        neural_instability = 1.0 - (theta_grounded + delta_grounded) / 2.0
+        instability += neural_instability * neural_weight
+        count += neural_weight
+    else:
+        # Stage-2 self-relative residuals (#79, #175 item 2)
+        humidity_weight = _nonneg_weight(cal.stability_weights, "humidity_dev", 0.25)
+        instability += (
+            _residual_channel_instability(
+                sensor_residuals,
+                "humidity_pct",
+                salience_mult=_nonneg_salience(salience, "humidity"),
+            )
+            * humidity_weight
+        )
+        count += humidity_weight
+
+        memory_weight = _nonneg_weight(cal.stability_weights, "memory", 0.3)
+        mem_instab = _residual_channel_instability(
+            sensor_residuals,
+            "memory_percent",
+            salience_mult=_nonneg_salience(salience, "memory"),
+        )
+        mem_pct = _valid_percent(r.memory_percent)
+        if mem_pct is not None and mem_pct >= _MEMORY_SAFETY_START_PCT:
+            mem_span = max(1.0, _MEMORY_SAFETY_FULL_PCT - _MEMORY_SAFETY_START_PCT)
+            mem_safety = min(1.0, (mem_pct - _MEMORY_SAFETY_START_PCT) / mem_span)
+            mem_instab = max(mem_instab, mem_safety)
+        instability += mem_instab * memory_weight
+        count += memory_weight
+
         pressure_weight = _nonneg_weight(cal.stability_weights, "pressure_dev", 0.15)
-        # ±20 hPa is significant weather change (configurable in future)
-        pressure_range = 20.0
-        pressure_dev = abs(r.pressure_hpa - cal.pressure_ideal) / pressure_range
-        pressure_dev = min(1, pressure_dev) * salience.get("pressure", 1.0)
-        pressure_dev = min(1, pressure_dev)
-        pressure_instability = pressure_dev * pressure_weight
-        instability += pressure_instability
+        instability += (
+            _residual_channel_instability(
+                sensor_residuals,
+                "pressure_hpa",
+                salience_mult=_nonneg_salience(salience, "pressure"),
+            )
+            * pressure_weight
+        )
         count += pressure_weight
 
-    # Computational dynamics heuristic: low I/O-integration + CPU/thermal
-    # stability view contributes instability under its explicit 0.1 weight.
-    # Fallback matches the dict default (was 0.2 vs the dict's 0.1 — a config
-    # missing the key silently DOUBLED the weight; #175 trap class).
-    # Each missing band contributes 0.0 groundedness (full uncertainty on its
-    # half, CLAUDE.md invariant 2) while retaining the observed half when only
-    # one of theta/delta is present, without sampling the stateful singleton.
-    neural_weight = _nonneg_weight(cal.stability_weights, "neural", 0.1)
-    theta_val = _finite_unit_band(r.eeg_theta_power)
-    delta_val = _finite_unit_band(r.eeg_delta_power)
-    theta_grounded = theta_val if theta_val is not None else 0.0
-    delta_grounded = delta_val if delta_val is not None else 0.0
-    neural_instability = 1.0 - (theta_grounded + delta_grounded) / 2.0
-    instability += neural_instability * neural_weight
-    count += neural_weight
+        # Neural stability uses I/O-wait theta residual only; delta derives from
+        # CPU variance + CPU temperature and would re-alias thermal/CPU signals (#175).
+        neural_weight = _nonneg_weight(cal.stability_weights, "neural", 0.1)
+        instability += (
+            _residual_channel_instability(sensor_residuals, "eeg_theta_power")
+            * neural_weight
+        )
+        count += neural_weight
 
     if count == 0:
-        return 0.5
+        stability = 0.5
+    else:
+        stability = 1.0 - (instability / count)
 
-    # Stability is inverse of instability (clamped to [0, 1])
-    stability = 1.0 - (instability / count)
-    return round(max(0, min(1, stability)), 3)
+    if sensor_residuals is not _SENSOR_RESIDUALS_UNSET and (
+        r.throttled_now is True or r.undervoltage_now is True
+    ):
+        stability = min(stability, _STABILITY_THROTTLED_CAP)
+
+    return round(max(0.0, min(1.0, stability)), 3)
 
 
 def _sense_presence(

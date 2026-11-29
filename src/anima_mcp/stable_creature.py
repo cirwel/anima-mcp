@@ -50,9 +50,18 @@ if sys.stdout.encoding != 'utf-8':
     except Exception:
         pass # If reconfigure fails (e.g. older python), we might be stuck
 
-from .anima import MoodMomentum
+from .anima import (
+    _SENSOR_RESIDUALS_UNSET,
+    Anima,
+    MoodMomentum,
+    _frozen_channel_count,
+    _make_neural_fallback_resolver,
+    _sense_stability,
+    _sense_warmth,
+)
+from .config import get_calibration
 from .inner_life import InnerLife
-from .sensor_residuals import SensorResidualTracker
+from .sensor_residuals import SensorResidualTracker, sensor_residuals_mode
 # NOTE: Broker does NOT import or init LEDDisplay — server owns LED hardware.
 # Agency LED brightness is communicated via shared memory.
 from .display.face import derive_face_state, face_to_ascii, EyeState
@@ -140,6 +149,7 @@ def run_creature():
     ) = runtime.init_identity_and_sensors()
 
     _mood_momentum = MoodMomentum()
+    _legacy_mood_momentum = MoodMomentum()
     _inner_life = InnerLife()
     try:
         _sensor_residuals = SensorResidualTracker()
@@ -282,6 +292,41 @@ def run_creature():
                 readings, _latest_led_proprioception, _prev_led_brightness, self_model
             )
 
+            # 2a-0. Score pre-update self-relative sensor residuals BEFORE
+            # sense_self() so Stage-2 sensing consumes this tick's z-scores.
+            _sr_mode = sensor_residuals_mode()
+            if _sensor_residuals is not None:
+                try:
+                    _sensor_residuals_snapshot = _sensor_residuals.observe(
+                        readings,
+                        external_light_lux=_external_light_for_environment,
+                    )
+                except Exception as e:
+                    _sensor_residuals_snapshot = None
+                    _err_now = time.monotonic()
+                    if _err_now - _last_sr_obs_error_log >= 300.0:
+                        _last_sr_obs_error_log = _err_now
+                        print(
+                            f"[SensorResiduals] Observation error: {e}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+            else:
+                _sensor_residuals_snapshot = None
+
+            # Default mode is "shadow" (moves_no_gate = True). Once Stage 2 is
+            # active ("auto" after gates latch, or explicit "stage2"), pass the
+            # snapshot (or None if init/observation failed -> fails toward unknown).
+            _stage2_used = (
+                (_sensor_residuals is not None and _sensor_residuals.stage2_active)
+                or (_sr_mode == "stage2")
+            )
+            _sr_for_anima = (
+                _sensor_residuals_snapshot if _stage2_used else _SENSOR_RESIDUALS_UNSET
+            )
+            _tick_neural_fallback = _make_neural_fallback_resolver(readings)
+            _prev_body_update_at = last_body_update_at
+
             # 2. Update Anima State and Inner Life
             (
                 anima,
@@ -296,25 +341,70 @@ def run_creature():
                 _mood_momentum,
                 _inner_life,
                 last_body_update_at,
+                sensor_residuals=_sr_for_anima,
+                neural_fallback=_tick_neural_fallback,
             )
 
-            # 2a-i. Shadow-only per-sensor self-relative residual baseline
+            # 2a-i. Record paired residual-vs-legacy correlations (never
+            # self-correlating residual z against residual-derived anima) and persist.
             if _sensor_residuals is not None:
                 try:
-                    _sensor_residuals_snapshot = _sensor_residuals.observe(
-                        readings,
-                        external_light_lux=_external_light_for_environment,
-                        current_warmth=anima.warmth,
-                        current_stability=anima.stability,
-                        current_clarity=anima.clarity,
-                    )
+                    _legacy_elapsed = max(0.0, last_body_update_at - _prev_body_update_at)
+                    if not _stage2_used:
+                        _legacy_mood_momentum._prev = {
+                            "warmth": anima.warmth,
+                            "clarity": anima.clarity,
+                            "stability": anima.stability,
+                            "presence": anima.presence,
+                        }
+                        _comp_warmth = anima.warmth
+                        _comp_stability = anima.stability
+                    else:
+                        _leg_salience = exp_filter.get_all_saliences() if exp_filter else None
+                        _leg_cal = get_calibration()
+                        _leg_frozen = _frozen_channel_count(readings)
+                        _leg_w = _sense_warmth(
+                            readings,
+                            _leg_cal,
+                            salience_weights=_leg_salience,
+                            neural_fallback=_tick_neural_fallback,
+                        )
+                        _leg_s = _sense_stability(
+                            readings,
+                            _leg_cal,
+                            salience_weights=_leg_salience,
+                            frozen_channel_count=_leg_frozen,
+                        )
+                        _leg_raw = Anima(
+                            warmth=_leg_w,
+                            clarity=anima.clarity,
+                            stability=_leg_s,
+                            presence=anima.presence,
+                            readings=readings,
+                        )
+                        _leg_smoothed = _legacy_mood_momentum.smooth(
+                            _leg_raw, elapsed_seconds=_legacy_elapsed
+                        )
+                        _comp_warmth = _leg_smoothed.warmth
+                        _comp_stability = _leg_smoothed.stability
+
+                    if _sensor_residuals_snapshot is not None:
+                        _sensor_residuals.record_legacy_comparison(
+                            current_warmth=_comp_warmth,
+                            current_stability=_comp_stability,
+                            current_clarity=anima.clarity,
+                        )
+                        # Publish the exact Stage-2 authority used to compute this
+                        # tick's anima (a newly earned latch takes effect next tick).
+                        _sensor_residuals_snapshot = _sensor_residuals.shm_snapshot(
+                            active_override=_stage2_used
+                        )
                 except Exception as e:
-                    _sensor_residuals_snapshot = None
                     _err_now = time.monotonic()
                     if _err_now - _last_sr_obs_error_log >= 300.0:
                         _last_sr_obs_error_log = _err_now
                         print(
-                            f"[SensorResiduals] Observation error: {e}",
+                            f"[SensorResiduals] Comparison update error: {e}",
                             file=sys.stderr,
                             flush=True,
                         )
@@ -501,6 +591,7 @@ def run_creature():
                 _exp_state,
                 _agency_led_brightness,
                 sensor_residuals=_sensor_residuals_snapshot,
+                sensor_residuals_stage2_active=_stage2_used,
             )
 
             # 4. Render Face (terminal only). Under systemd stdout is the
