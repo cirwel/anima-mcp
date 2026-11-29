@@ -1526,3 +1526,19 @@ def test_build_verdict_from_payload_accepts_receipt_and_bounded_envelopes(
     assert verdict["margin"] == expected_margin
     assert verdict["governance_eisv"] is None
     assert verdict["governance_eisv_source"] == "not_returned_by_unitares"
+
+
+def test_extract_governance_eisv_pairs_source_with_winning_container():
+    """Incomplete outer candidate with source A must not taint valid raw_governance vector from source B."""
+    from anima_mcp.unitares_bridge import _extract_governance_eisv
+
+    payload = {
+        "metrics": {"primary_eisv": {"E": 0.7}, "primary_eisv_source": "outer_stale"},
+        "raw_governance": {
+            "primary_eisv": {"E": 0.74, "I": 0.81, "S": 0.19, "V": -0.03},
+            "primary_eisv_source": "behavioral",
+        },
+    }
+    vec, source = _extract_governance_eisv(payload)
+    assert vec == {"E": 0.74, "I": 0.81, "S": 0.19, "V": -0.03}
+    assert source == "behavioral"

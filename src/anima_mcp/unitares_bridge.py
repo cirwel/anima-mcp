@@ -421,28 +421,28 @@ def _extract_governance_eisv(
     state_sum = response.get("state_summary")
     state_sum = state_sum if isinstance(state_sum, dict) else {}
     metrics = response.get("metrics")
+    metrics_dict = metrics if isinstance(metrics, dict) else {}
     raw_metrics = raw_gov.get("metrics")
+    raw_metrics_dict = raw_metrics if isinstance(raw_metrics, dict) else {}
+
+    top_source = response.get("primary_eisv_source") or metrics_dict.get("primary_eisv_source")
+    raw_source = raw_gov.get("primary_eisv_source") or raw_metrics_dict.get("primary_eisv_source")
+    state_source = state_sum.get("primary_eisv_source")
+
     candidates = [
-        response.get("primary_eisv"),
-        metrics.get("primary_eisv") if isinstance(metrics, dict) else None,
-        raw_gov.get("primary_eisv"),
-        raw_metrics.get("primary_eisv") if isinstance(raw_metrics, dict) else None,
-        metrics,
-        raw_metrics,
-        response,
-        raw_gov,
-        state_sum,
-        response.get("eisv"),
-        raw_gov.get("eisv"),
+        (response.get("primary_eisv"), top_source),
+        (metrics_dict.get("primary_eisv"), metrics_dict.get("primary_eisv_source") or top_source),
+        (raw_gov.get("primary_eisv"), raw_source),
+        (raw_metrics_dict.get("primary_eisv"), raw_metrics_dict.get("primary_eisv_source") or raw_source),
+        (metrics, metrics_dict.get("primary_eisv_source") or top_source),
+        (raw_metrics, raw_metrics_dict.get("primary_eisv_source") or raw_source),
+        (response, top_source),
+        (raw_gov, raw_source),
+        (state_sum, state_source),
+        (response.get("eisv"), top_source),
+        (raw_gov.get("eisv"), raw_source),
     ]
-    source = (
-        response.get("primary_eisv_source")
-        or (metrics.get("primary_eisv_source") if isinstance(metrics, dict) else None)
-        or raw_gov.get("primary_eisv_source")
-        or (raw_metrics.get("primary_eisv_source") if isinstance(raw_metrics, dict) else None)
-        or state_sum.get("primary_eisv_source")
-    )
-    for candidate in candidates:
+    for candidate, source in candidates:
         vector = _validated_eisv_vector(candidate)
         if vector is not None:
             return vector, str(
@@ -1655,6 +1655,8 @@ class UnitaresBridge:
             or act_sum.get("reason")
             or decision.get("reason")
             or raw_gov.get("reason")
+            or governance_result.get("next_action")
+            or governance_result.get("recovery_hint")
             or "Governance check completed"
         )
         return {
