@@ -1624,7 +1624,9 @@ class UnitaresBridge:
             "error_code": AGENT_PAUSED_CODE,
             "source": "unitares",
             "offline": False,
-            "unitares_agent_id": self._agent_id,
+            # The refusal names no bound UUID; never substitute Lumen's own
+            # anima id (X-Agent-Id) for UNITARES's binding.
+            "unitares_agent_id": None,
             **_state_space_fields(body_projection),
         }
 
