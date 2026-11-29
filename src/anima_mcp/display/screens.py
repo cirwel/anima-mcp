@@ -105,12 +105,44 @@ class ScreenState:
     brightness_overlay_level: float = 1.0  # Display brightness level for bar
     controls_overlay_until: float = 0.0  # Show controls overlay until this timestamp
 
-    # Governance verdict enforcement: pause drawing when governance says pause/halt
-    governance_paused: bool = False  # True when action in ("pause", "halt")
+    # Governance verdict enforcement: pause drawing when a reachable UNITARES
+    # says pause/halt/reject. A local (offline) reading never sets this.
+    governance_paused: bool = False  # True when a UNITARES action in ("pause", "halt", "reject")
+    # UNITARES unreachable: the decision is Lumen's own local reading. Shown as
+    # "offline" on the notepad; drawing continues.
+    governance_offline: bool = False
+    governance_offline_reading: str = ""  # e.g. "local tight" (margin of the local reading)
 
 
 class ScreenRenderer(HomeMixin, InfoMixin, MindMixin, MessagesMixin, ArtMixin):
     """Renders different screens to display."""
+
+    def _apply_governance_verdict(self, governance: dict) -> None:
+        """Update the pause/offline display state from one governance decision.
+
+        A local decision (``source: "local"`` or ``offline: True``) is Lumen's
+        own reading while UNITARES is unreachable. It is shown as offline and
+        has no authority over the pause flag in either direction: it never
+        sets a pause, and it does not clear a pause a reachable UNITARES set
+        (whether that pause still holds is unknown until UNITARES answers).
+        From a reachable UNITARES, pause/halt/reject set the flag and
+        proceed/guide clear it; ``guide`` is a non-blocking verdict.
+        """
+        action = governance.get("action", "proceed")
+        source = str(governance.get("source") or "").lower()
+        if source == "local" or governance.get("offline") is True:
+            self._state.governance_offline = True
+            margin = governance.get("margin")
+            self._state.governance_offline_reading = (
+                f"local {margin}" if isinstance(margin, str) and margin else "local"
+            )
+            return
+        self._state.governance_offline = False
+        self._state.governance_offline_reading = ""
+        if action in ("pause", "halt", "reject"):
+            self._state.governance_paused = True
+        elif action in ("proceed", "guide"):
+            self._state.governance_paused = False
 
     # Pre-compiled keyword sets for mood coloring (avoid recreating on each render)
     _FEELING_WORDS = frozenset(['feel', 'warm', 'comfort', 'content', 'happy', 'joy'])
@@ -954,11 +986,7 @@ class ScreenRenderer(HomeMixin, InfoMixin, MindMixin, MessagesMixin, ArtMixin):
 
             # Enforce governance verdicts: pause drawing when governance says pause/halt
             if governance:
-                action = governance.get("action", "proceed")
-                if action in ("pause", "halt", "reject"):
-                    self._state.governance_paused = True
-                elif action == "proceed":
-                    self._state.governance_paused = False
+                self._apply_governance_verdict(governance)
 
             # Check Lumen's canvas autonomy (can save/clear regardless of screen)
             # Throttle to every 10th frame — save/energy checks don't need 3Hz

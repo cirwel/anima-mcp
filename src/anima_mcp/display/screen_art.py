@@ -52,13 +52,15 @@ class ArtMixin:
                     self._display._show()
                 return
 
-            # Governance verdict: pause drawing when governance says pause/halt/reject
+            # Governance verdict: pause drawing when a reachable UNITARES says
+            # pause/halt/reject. Only a UNITARES verdict sets this flag; an
+            # offline local reading is shown as "offline" below instead.
             if getattr(self._state, 'governance_paused', False):
                 image, draw = self._display._create_canvas((0, 0, 0))
                 fonts = self._get_fonts()
                 font = fonts['giant']
                 draw.text((20, 80), "Governance\nPaused", fill=COLORS.SOFT_ORANGE, font=font)
-                draw.text((20, 160), "Waiting for\nproceed", fill=COLORS.TEXT_DIM, font=fonts.get('small', font))
+                draw.text((20, 160), "UNITARES verdict\nWaiting for proceed", fill=COLORS.TEXT_DIM, font=fonts.get('small', font))
                 if hasattr(self._display, '_image'):
                     self._display._image = image
                 if hasattr(self._display, '_show'):
@@ -146,6 +148,18 @@ class ArtMixin:
                 # Semi-transparent background for readability
                 draw.rectangle([85, 5, 155, 25], fill=(15, 40, 15))
                 draw.text((90, 7), text, fill=COLORS.SOFT_GREEN, font=font)
+
+            # UNITARES unreachable: label the offline local reading on the
+            # shown frame only (never baked into the cached canvas). Drawing
+            # has already continued above.
+            if getattr(self._state, 'governance_offline', False):
+                fonts = self._get_fonts()
+                font_small = fonts.get('micro') or fonts.get('small')
+                reading = getattr(self._state, 'governance_offline_reading', '') or 'local'
+                label = f"offline \u00b7 {reading}"
+                # Above the empty-canvas "waiting..." line (y=220).
+                draw.rectangle([4, 205, 170, 218], fill=(20, 20, 20))
+                draw.text((8, 206), label, fill=COLORS.TEXT_DIM, font=font_small)
 
             # CRITICAL: Always update display - ensure image is shown
             try:

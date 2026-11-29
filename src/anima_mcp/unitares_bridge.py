@@ -60,6 +60,38 @@ class _ScopeDeniedError(Exception):
     """HTTP 403 AgentTokenScope from UNITARES — hold cooldown until config/deploy updates."""
 
 
+class _AgentPausedError(Exception):
+    """UNITARES refused the check-in with ``AGENT_PAUSED``.
+
+    A pause is a governance verdict, not a transport failure: it becomes a
+    ``source: "unitares"`` pause decision and never trips the circuit breaker.
+    Mirrors ``AnimaBroker.Governance.Client`` (Sentinel lesson: swallowing a
+    pause as a generic tool error left a resident dark for hours).
+    """
+
+
+AGENT_PAUSED_CODE = "AGENT_PAUSED"
+
+
+def agent_paused_detail(payload: Any) -> Optional[str]:
+    """Return the refusal detail when ``payload`` is UNITARES's AGENT_PAUSED refusal.
+
+    UNITARES's ``error_response`` is ``{"success": false, "error_code":
+    "AGENT_PAUSED", "error": ...}``. On REST that object arrives inside the
+    ``result`` of a ``success: true`` envelope (``_build_http_tool_response``);
+    on ``/mcp/`` it is the JSON text of ``content[0]``. Returns None for any
+    other payload.
+    """
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("error_code") != AGENT_PAUSED_CODE:
+        return None
+    if payload.get("success") is True:
+        return None
+    detail = payload.get("error") or payload.get("detail") or payload.get("reason")
+    return str(detail) if detail else "agent paused"
+
+
 def is_rest_tools_url(url: Optional[str]) -> bool:
     """True when URL points to the UNITARES REST ``/v1/tools/call`` endpoint."""
     if not url:
@@ -216,6 +248,16 @@ def parse_rest_tool_response(
             "error_type": error_type or "ServerError",
             "recovery": recovery,
         }
+    if status == 200 and payload.get("success") is False:
+        paused = agent_paused_detail(payload)
+        if paused is not None:
+            return {
+                "kind": "agent_paused",
+                "result": payload,
+                "error": _redact_secret(paused, token=token),
+                "error_type": AGENT_PAUSED_CODE,
+                "recovery": recovery,
+            }
     if status != 200 or payload.get("success") is False:
         if "rate limit" in str(err_msg).lower():
             return {
@@ -253,6 +295,15 @@ def parse_rest_tool_response(
                     token=token,
                 ),
                 "error_type": inner.get("error_code") or "IdentityRefusal",
+                "recovery": None,
+            }
+        paused = agent_paused_detail(inner)
+        if paused is not None:
+            return {
+                "kind": "agent_paused",
+                "result": inner,
+                "error": _redact_secret(paused, token=token),
+                "error_type": AGENT_PAUSED_CODE,
                 "recovery": None,
             }
         if outer_is_error or inner.get("isError") or inner.get("success") is False:
@@ -1068,7 +1119,8 @@ class UnitaresBridge:
 
         Returns:
             Governance decision dict with:
-            - action: "proceed" | "pause" | "halt"
+            - action: "proceed" | "guide" | "pause" | "halt" ("pause" only
+              from a reachable UNITARES, never from the local reading)
             - margin: "comfortable" | "tight" | "critical", or None when
               UNITARES returned a verdict without one
             - reason: Human-readable explanation
@@ -1076,6 +1128,8 @@ class UnitaresBridge:
             - governance_eisv: UNITARES's inferred state, or None if omitted
             - eisv: deprecated alias of body_eisv_projection
             - source: "unitares" | "local" (which governance system responded)
+            - offline: True when source is "local" (UNITARES unreachable);
+              the local reading is then in ``local_reading``
         """
         logger.debug("check_in called: is_first_check_in=%s, identity=%s", is_first_check_in, identity is not None)
 
@@ -1116,6 +1170,12 @@ class UnitaresBridge:
                 # Healthy binding — keep the recovery anchor fresh (#97).
                 await self._harvest_anchor()
                 return result
+            except _AgentPausedError as e:
+                # A real UNITARES pause: a verdict from a reachable server.
+                # Not a circuit-breaker failure and not a local fallback; the
+                # failure count is left as it was (Elixir client parity).
+                logger.warning("UNITARES reports Lumen paused: %s", e)
+                return self._paused_verdict(body_projection, str(e))
             except IdentityRefusedError as e:
                 if self._is_rest_mode():
                     logger.error("UNITARES REST session unbound: %s", e)
@@ -1140,6 +1200,9 @@ class UnitaresBridge:
                         self._circuit_failures = 0
                         self._circuit_current_backoff = self._circuit_backoff_base
                         return result
+                    except _AgentPausedError as paused_err:
+                        logger.warning("UNITARES reports Lumen paused: %s", paused_err)
+                        return self._paused_verdict(body_projection, str(paused_err))
                     except Exception as retry_err:
                         logger.warning("Post-re-anchor retry failed: %s", retry_err)
                 self._circuit_failures += 1
@@ -1373,6 +1436,11 @@ class UnitaresBridge:
                     raise _ScopeDeniedError(rest_resp["error"])
                 if kind == "rate_limited":
                     raise _RateLimitedError(rest_resp["error"])
+                if kind == "agent_paused":
+                    # Reachable server, real verdict: the transport is healthy.
+                    self._auth_state = "ok"
+                    self._last_availability_error = None
+                    raise _AgentPausedError(rest_resp["error"])
                 raise Exception(rest_resp["error"])
 
             # MCP JSON-RPC request
@@ -1422,6 +1490,12 @@ class UnitaresBridge:
                             if "content" in governance_result and governance_result["content"]:
                                 c = governance_result["content"][0]
                                 error_text = c.get("text", error_text)
+                            try:
+                                paused = agent_paused_detail(json.loads(error_text))
+                            except (TypeError, ValueError):
+                                paused = None
+                            if paused is not None:
+                                raise _AgentPausedError(paused)
                             raise Exception(f"UNITARES rejected check-in: {error_text}")
 
                         # MCP wraps tool results in content[0]["text"] as JSON string
@@ -1452,6 +1526,13 @@ class UnitaresBridge:
                                 f"{governance_result.get('hint') or governance_result.get('error') or 'session binding unresolved'}"
                             )
 
+                        # AGENT_PAUSED is a verdict, not an error (mirrors the
+                        # Elixir client): classify it before the generic
+                        # success:false branch swallows it as a failure.
+                        paused = agent_paused_detail(governance_result)
+                        if paused is not None:
+                            raise _AgentPausedError(paused)
+
                         # Check application-level error (success: false)
                         if governance_result.get("success") is False:
                             error_code = governance_result.get("error_code", "UNKNOWN")
@@ -1479,7 +1560,13 @@ class UnitaresBridge:
             raise Exception("aiohttp not installed - cannot connect to UNITARES")
         except asyncio.TimeoutError:
             raise Exception("Timeout connecting to UNITARES server")
-        except (IdentityRefusedError, _RateLimitedError, _UnauthorizedError, _ScopeDeniedError):
+        except (
+            IdentityRefusedError,
+            _RateLimitedError,
+            _UnauthorizedError,
+            _ScopeDeniedError,
+            _AgentPausedError,
+        ):
             raise
         except Exception as e:
             raise Exception(f"Error calling UNITARES: {e}")
@@ -1518,6 +1605,29 @@ class UnitaresBridge:
             **_state_space_fields(body_projection, governance_result),
         }
     
+    def _paused_verdict(
+        self,
+        body_projection: BodyEISVProjection,
+        detail: str,
+    ) -> Dict[str, Any]:
+        """A real UNITARES ``AGENT_PAUSED`` refusal, as a governance decision.
+
+        Mirrors the Elixir client's ``{:agent_paused, detail}`` branch: action
+        ``pause``, no margin (a paused Lumen must not be published as
+        comfortable), source ``unitares`` because a reachable server said so.
+        """
+        return {
+            "action": "pause",
+            "margin": None,
+            "reason": "agent_paused",
+            "pause_detail": detail,
+            "error_code": AGENT_PAUSED_CODE,
+            "source": "unitares",
+            "offline": False,
+            "unitares_agent_id": self._agent_id,
+            **_state_space_fields(body_projection),
+        }
+
     def _local_governance(
         self,
         anima: Anima,
@@ -1526,9 +1636,17 @@ class UnitaresBridge:
         error: Optional[str] = None
     ) -> Dict[str, Any]:
         """
-        Local governance decision (fallback if UNITARES unavailable).
-        
-        Uses simple thresholds based on the body EISV projection.
+        Local reading while UNITARES is unreachable. Never a pause.
+
+        This is Lumen reading its own body EISV projection against the
+        reference cuts below; it is not a governance verdict. An unreachable
+        server is an infrastructure outage, and a reachable server's default
+        posture is observe (it does not pause Lumen), so the offline path must
+        not be stricter than the online one. The action is therefore
+        ``proceed`` (all margins non-negative) or ``guide`` (a cut crossed),
+        with ``offline: True`` and the signed margins kept in ``local_reading``
+        so they stay visible. Only a real UNITARES ``AGENT_PAUSED`` refusal
+        (``_paused_verdict``) produces a pause.
         """
         # Compute signed margins (positive = within bounds, negative = crossed)
         # UNITARES thresholds (from governance_config.py):
@@ -1537,8 +1655,8 @@ class UnitaresBridge:
 
         # Signed margins: positive = room to threshold, negative = past threshold.
         # V (Valence) is telemetry, not a gate — it carries little outcome signal
-        # and gating on it homogenises agents, so the local fallback no longer
-        # pauses on V (reported in eisv for observability only).
+        # and gating on it homogenises agents, so the local reading does not
+        # consider V (reported in eisv for observability only).
         margins = {
             "risk": RISK_THRESHOLD - body_projection.entropy,
             "coherence": body_projection.integrity - COHERENCE_THRESHOLD,
@@ -1559,8 +1677,10 @@ class UnitaresBridge:
             else:
                 margin = "warning"
 
-            action = "pause"
-            reason = f"Crossed {worst_edge} threshold by {distance_past:.2f}"
+            # guide, never pause: an offline reading carries no authority to
+            # stop Lumen (council + consult decision, 2026-11-28).
+            action = "guide"
+            reason = f"Offline local reading: past {worst_edge} by {distance_past:.2f}"
             nearest_edge = worst_edge
         else:
             # All within bounds - find nearest edge
@@ -1574,20 +1694,30 @@ class UnitaresBridge:
                 margin = "tight"
 
             action = "proceed"
-            reason = f"State healthy (margin: {margin})"
-        
+            reason = f"Offline local reading: within bounds (margin: {margin})"
+
         if error:
             reason += f" [UNITARES unavailable: {error}]"
-        
+        else:
+            reason += " [UNITARES unavailable]"
+
         return {
             "action": action,
             "margin": margin,
             "reason": reason,
             "source": "local",
+            "offline": True,
+            "unitares_reachable": False,
             "nearest_edge": nearest_edge,
+            "local_reading": {
+                "entropy": body_projection.entropy,
+                "integrity": body_projection.integrity,
+                "margins": {k: round(v, 4) for k, v in margins.items()},
+                "crossed": sorted(crossed),
+            },
             **_state_space_fields(body_projection),
         }
-    
+
     def set_agent_id(self, agent_id: str):
         """Set agent ID for UNITARES."""
         self._agent_id = agent_id
