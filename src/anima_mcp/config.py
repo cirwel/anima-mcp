@@ -11,6 +11,7 @@ Adapts to:
 """
 
 import json
+import math
 import os
 import sys
 import uuid
@@ -169,6 +170,45 @@ class NervousSystemCalibration:
         """Create from dictionary."""
         return cls(**data)
     
+    def sanitize_component_weights(self) -> list[str]:
+        """Clamp negative/invalid stored component weights on load so a single bad
+        weight entry does not discard learned ideals or CURIOSITY_PIVOT_* thresholds."""
+        notes: list[str] = []
+        for dict_name in (
+            "warmth_weights",
+            "clarity_weights",
+            "stability_weights",
+            "presence_weights",
+        ):
+            weight_dict = getattr(self, dict_name, None)
+            if not isinstance(weight_dict, dict):
+                continue
+            changed = False
+            cleaned: Dict[str, float] = {}
+            for key, raw in weight_dict.items():
+                if isinstance(raw, bool):
+                    cleaned[key] = 0.0
+                    changed = True
+                    continue
+                try:
+                    val = float(raw)
+                except (TypeError, ValueError, OverflowError):
+                    cleaned[key] = 0.0
+                    changed = True
+                    continue
+                if not math.isfinite(val) or val < 0.0:
+                    cleaned[key] = 0.0
+                    changed = True
+                else:
+                    cleaned[key] = val
+            if changed:
+                total = sum(cleaned.values())
+                if total > 0.0 and not (0.9 <= total <= 1.1):
+                    cleaned = {k: v / total for k, v in cleaned.items()}
+                notes.append(f"{dict_name} clamped negative/invalid entries to 0.0")
+                setattr(self, dict_name, cleaned)
+        return notes
+
     def validate(self) -> Tuple[bool, Optional[str]]:
         """Validate calibration values are sensible."""
         if self.cpu_temp_min >= self.cpu_temp_max:
@@ -192,10 +232,32 @@ class NervousSystemCalibration:
         if not (0 <= self.neural_weight <= 1) or not (0 <= self.physical_weight <= 1):
             return False, "neural_weight and physical_weight must be 0-1"
         
-        # Check weights sum to ~1.0 (allow some tolerance)
-        for weight_dict in [self.warmth_weights, self.clarity_weights, 
-                           self.stability_weights, self.presence_weights]:
-            total = sum(weight_dict.values())
+        # Check component weights are finite non-negative and sum to ~1.0
+        for dict_name, weight_dict in [
+            ("warmth_weights", self.warmth_weights),
+            ("clarity_weights", self.clarity_weights),
+            ("stability_weights", self.stability_weights),
+            ("presence_weights", self.presence_weights),
+        ]:
+            for key, weight in weight_dict.items():
+                if isinstance(weight, bool) or not isinstance(weight, (int, float)):
+                    return (
+                        False,
+                        f"{dict_name}[{key!r}] must be finite and non-negative, got {weight!r}",
+                    )
+                try:
+                    fweight = float(weight)
+                except (TypeError, ValueError, OverflowError):
+                    return (
+                        False,
+                        f"{dict_name}[{key!r}] overflowed float conversion",
+                    )
+                if not math.isfinite(fweight) or fweight < 0.0:
+                    return (
+                        False,
+                        f"{dict_name}[{key!r}] must be finite and non-negative, got {weight!r}",
+                    )
+            total = sum(float(v) for v in weight_dict.values())
             if not (0.9 <= total <= 1.1):  # Allow 10% tolerance
                 return False, f"Weights should sum to ~1.0, got {total}"
         
@@ -305,6 +367,13 @@ class ConfigManager:
                     data = json.load(f)
 
             config = AnimaConfig.from_dict(data)
+            sanitized_notes = config.nervous_system.sanitize_component_weights()
+            if sanitized_notes:
+                print(
+                    f"[Config] Warning: Sanitized component weights on load ({'; '.join(sanitized_notes)})",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
             # Validate
             valid, error = config.validate()

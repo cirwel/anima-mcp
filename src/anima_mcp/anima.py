@@ -272,7 +272,13 @@ def sense_self(
         calibration = _apply_drift_to_calibration(calibration, drift_midpoints)
 
     frozen_channel_count = _frozen_channel_count(readings)
-    warmth = _sense_warmth(readings, calibration, salience_weights=salience_weights)
+    neural_fallback = _make_neural_fallback_resolver(readings)
+    warmth = _sense_warmth(
+        readings,
+        calibration,
+        salience_weights=salience_weights,
+        neural_fallback=neural_fallback,
+    )
     clarity_attribution: Dict[str, Any] = {}
     clarity = _sense_clarity(
         readings,
@@ -282,6 +288,7 @@ def sense_self(
         frozen_channel_count=frozen_channel_count,
         external_light_lux=external_light_lux,
         attribution=clarity_attribution,
+        neural_fallback=neural_fallback,
     )
     stability = _sense_stability(
         readings,
@@ -289,7 +296,12 @@ def sense_self(
         salience_weights=salience_weights,
         frozen_channel_count=frozen_channel_count,
     )
-    presence = _sense_presence(readings, calibration, salience_weights=salience_weights)
+    presence = _sense_presence(
+        readings,
+        calibration,
+        salience_weights=salience_weights,
+        neural_fallback=neural_fallback,
+    )
 
     # Clamp to valid range — defensive against edge cases in weighted averages
     warmth = max(0.0, min(1.0, warmth))
@@ -367,9 +379,16 @@ def sense_self_with_memory(
         calibration = _apply_drift_to_calibration(calibration, drift_midpoints)
 
     # Base sensed state (raw, before memory influence). Advance channel
-    # liveness once for this physical sample, not once per derived dimension.
+    # liveness and any degraded computational-neural fallback at most once for
+    # this physical sample, not once per derived dimension.
     frozen_channel_count = _frozen_channel_count(readings)
-    raw_warmth = _sense_warmth(readings, calibration, salience_weights=salience_weights)
+    neural_fallback = _make_neural_fallback_resolver(readings)
+    raw_warmth = _sense_warmth(
+        readings,
+        calibration,
+        salience_weights=salience_weights,
+        neural_fallback=neural_fallback,
+    )
     clarity_attribution: Dict[str, Any] = {}
     raw_clarity = _sense_clarity(
         readings,
@@ -379,6 +398,7 @@ def sense_self_with_memory(
         frozen_channel_count=frozen_channel_count,
         external_light_lux=external_light_lux,
         attribution=clarity_attribution,
+        neural_fallback=neural_fallback,
     )
     raw_stability = _sense_stability(
         readings,
@@ -386,7 +406,12 @@ def sense_self_with_memory(
         salience_weights=salience_weights,
         frozen_channel_count=frozen_channel_count,
     )
-    raw_presence = _sense_presence(readings, calibration, salience_weights=salience_weights)
+    raw_presence = _sense_presence(
+        readings,
+        calibration,
+        salience_weights=salience_weights,
+        neural_fallback=neural_fallback,
+    )
 
     warmth, clarity, stability, presence = raw_warmth, raw_clarity, raw_stability, raw_presence
 
@@ -476,11 +501,102 @@ def sense_self_with_memory(
 # lacked the bands. That sensor is a stateful singleton: every call appends to
 # its CPU/temperature history and advances its EMA and dt clock, so a term that
 # contributed nothing still moved the delta/theta/gamma the next real reading
-# reports, and could raise out of sense_self(). A zero-weight term now samples
-# nothing. A non-zero override keeps the old fallback unchanged.
+# reports, and could raise out of sense_self().
+#
+# Rules enforced here:
+#   1. Zero-weight terms never sample the singleton.
+#   2. Non-zero overrides sample the singleton at most ONCE per sense_self()
+#      tick (_make_neural_fallback_resolver), and only when cpu_percent is a
+#      valid [0, 100] reading (never fabricating idle cpu_percent=0 -> alpha=1).
+#   3. Out-of-domain band values (<0 or >1) are treated as corrupt/unavailable
+#      (None), never clamped to 1.0 healthy.
+#   4. Unknown handling matches each dimension's aggregation algebra:
+#      - Weighted means of available [0, 1] components (warmth, clarity) omit
+#        unavailable components (returning neutral 0.5 when none remain).
+#      - Penalty accumulators (stability, presence: 1 - penalty / count) score
+#        an ungrounded slice at full uncertainty (1.0 penalty).
 
 
-def _sense_warmth(r: SensorReadings, cal: NervousSystemCalibration, *, salience_weights: Optional[Dict[str, float]] = None) -> float:
+def _nonneg_weight(weights: Dict[str, float], key: str, default: float) -> float:
+    """Return a finite non-negative component weight, clamping negatives/invalid to 0.0."""
+    raw = weights.get(key, default)
+    if isinstance(raw, bool):
+        return 0.0
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if not math.isfinite(val) or val <= 0.0:
+        return 0.0
+    return val
+
+
+def _finite_unit_band(value: Any) -> Optional[float]:
+    """Return value in [0, 1] when finite and in-domain, else None (Invariant 2)."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(numeric) or numeric < 0.0 or numeric > 1.0:
+        return None
+    return numeric
+
+
+def _valid_percent(value: Any) -> Optional[float]:
+    """Return a valid [0, 100] percentage, else None."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(numeric) or numeric < 0.0 or numeric > 100.0:
+        return None
+    return numeric
+
+
+def _make_neural_fallback_resolver(r: SensorReadings):
+    """Lazily compute ComputationalNeuralState at most once for a SensorReadings sample."""
+    computed = False
+    cached = None
+
+    def _resolve():
+        nonlocal computed, cached
+        if computed:
+            return cached
+        computed = True
+        cpu_pct = _valid_percent(r.cpu_percent)
+        if cpu_pct is None:
+            cached = None
+            return None
+        mem_pct = _valid_percent(r.memory_percent)
+        cpu_temp = None
+        if r.cpu_temp_c is not None and not isinstance(r.cpu_temp_c, bool):
+            try:
+                ct = float(r.cpu_temp_c)
+                if math.isfinite(ct):
+                    cpu_temp = ct
+            except (TypeError, ValueError, OverflowError):
+                cpu_temp = None
+        cached = get_computational_neural_state(
+            cpu_percent=cpu_pct,
+            memory_percent=mem_pct if mem_pct is not None else 50.0,
+            cpu_temp=cpu_temp,
+        )
+        return cached
+
+    return _resolve
+
+
+def _sense_warmth(
+    r: SensorReadings,
+    cal: NervousSystemCalibration,
+    *,
+    salience_weights: Optional[Dict[str, float]] = None,
+    neural_fallback: Any = None,
+) -> float:
     """
     How warm does the creature feel?
 
@@ -505,7 +621,7 @@ def _sense_warmth(r: SensorReadings, cal: NervousSystemCalibration, *, salience_
             cpu_warmth *= salience.get("cpu_temp", 1.0)
             cpu_warmth = max(0, min(1, cpu_warmth))
             components.append(cpu_warmth)
-            weights.append(cal.warmth_weights.get("cpu_temp", 0.35))
+            weights.append(_nonneg_weight(cal.warmth_weights, "cpu_temp", 0.35))
 
     # Ambient temp: calibrated range -> 0-1 (environmental warmth)
     if r.ambient_temp_c is not None:
@@ -516,26 +632,25 @@ def _sense_warmth(r: SensorReadings, cal: NervousSystemCalibration, *, salience_
             ambient_warmth *= salience.get("ambient_temp", 1.0)
             ambient_warmth = max(0, min(1, ambient_warmth))
             components.append(ambient_warmth)
-            weights.append(cal.warmth_weights.get("ambient_temp", 0.45))
+            weights.append(_nonneg_weight(cal.warmth_weights, "ambient_temp", 0.45))
 
     # Legacy-named beta/gamma computational views. This contribution is
     # disabled by default calibration to avoid counting CPU activity twice.
     # Fallback 0.0, not the historical 0.20: a config file predating the
     # "neural" key must not silently resurrect the CPU% alias (config.py
     # warmth_weights explains the de-alias).
-    neural_weight = cal.warmth_weights.get("neural", 0.0)
-    if r.eeg_beta_power is not None and r.eeg_gamma_power is not None:
-        components.append((r.eeg_beta_power + r.eeg_gamma_power) / 2)
+    neural_weight = _nonneg_weight(cal.warmth_weights, "neural", 0.0)
+    beta_val = _finite_unit_band(r.eeg_beta_power)
+    gamma_val = _finite_unit_band(r.eeg_gamma_power)
+    if beta_val is not None and gamma_val is not None:
+        components.append((beta_val + gamma_val) / 2)
         weights.append(neural_weight)
     elif neural_weight > 0:
-        # Fallback: derive from system metrics directly. Only for a term that
-        # counts — see _neural_fallback_note.
-        neural = get_computational_neural_state(
-            cpu_percent=r.cpu_percent or 0,
-            memory_percent=r.memory_percent or 50
-        )
-        components.append((neural.beta + neural.gamma) / 2)
-        weights.append(neural_weight)
+        resolve = neural_fallback or _make_neural_fallback_resolver(r)
+        neural = resolve()
+        if neural is not None:
+            components.append((neural.beta + neural.gamma) / 2)
+            weights.append(neural_weight)
 
     if not components:
         return 0.5
@@ -615,6 +730,7 @@ def _sense_clarity(
     frozen_channel_count: Optional[int] = None,
     external_light_lux: Any = _EXTERNAL_LIGHT_UNSET,
     attribution: Optional[Dict[str, Any]] = None,
+    neural_fallback: Any = None,
 ) -> float:
     """
     How clearly can the creature perceive its own internal state?
@@ -658,12 +774,13 @@ def _sense_clarity(
 
     # Prediction accuracy: How well I understand my own state changes
     # This is the core of "internal seeing" - accurate self-prediction = clarity
+    pred_weight = _nonneg_weight(cal.clarity_weights, "prediction_accuracy", 0.5)
     if prediction_accuracy is not None:
         # prediction_accuracy should be 0-1 (1 - normalized_mean_error)
         add_component(
             "prediction_accuracy",
             prediction_accuracy,
-            cal.clarity_weights.get("prediction_accuracy", 0.5),
+            pred_weight,
             source="adaptive_prediction_error",
             fallback=False,
         )
@@ -673,7 +790,7 @@ def _sense_clarity(
         add_component(
             "prediction_accuracy",
             0.5,
-            cal.clarity_weights.get("prediction_accuracy", 0.5),
+            pred_weight,
             source="neutral_fallback",
             fallback=True,
         )
@@ -701,7 +818,7 @@ def _sense_clarity(
     add_component(
         "sensor_coverage",
         coverage,
-        cal.clarity_weights.get("sensor_coverage", 0.15),
+        _nonneg_weight(cal.clarity_weights, "sensor_coverage", 0.15),
         source="informing_physical_channels",
         present_channels=present_sensor_count,
         frozen_channels=frozen_count,
@@ -713,6 +830,7 @@ def _sense_clarity(
     # their former raw behavior; the live broker passes either a residual or
     # explicit None, so self-glow never enters environmental clarity there.
     # Log scale: 1 lux → 0.0, light_max_lux → 1.0
+    world_light_weight = _nonneg_weight(cal.clarity_weights, "world_light", 0.15)
     clarity_light = (
         r.light_lux
         if external_light_lux is _EXTERNAL_LIGHT_UNSET
@@ -737,7 +855,7 @@ def _sense_clarity(
         add_component(
             "external_light",
             light_clarity,
-            cal.clarity_weights.get("world_light", 0.15),
+            world_light_weight,
             source=(
                 "raw_lux_legacy_compatibility"
                 if external_light_lux is _EXTERNAL_LIGHT_UNSET
@@ -750,38 +868,39 @@ def _sense_clarity(
         details["external_light"] = {
             "available": False,
             "value": None,
-            "configured_weight": round(
-                max(0.0, float(cal.clarity_weights.get("world_light", 0.15))),
-                6,
-            ),
+            "configured_weight": round(world_light_weight, 6),
             "source": "gated_external_lux_residual_unavailable",
             "input_lux": None,
         }
 
     # Alpha computational view in a legacy EEG-named field.
     # Fallback 0.0, not the historical 0.3 — same reasoning as warmth's.
-    alpha_weight = cal.clarity_weights.get("neural", 0.0)
-    if r.eeg_alpha_power is not None:
+    alpha_weight = _nonneg_weight(cal.clarity_weights, "neural", 0.0)
+    alpha_val = _finite_unit_band(r.eeg_alpha_power)
+    if alpha_val is not None:
         add_component(
             "computational_alpha",
-            r.eeg_alpha_power,
+            alpha_val,
             alpha_weight,
             source="sensor_readings.eeg_alpha_power",
         )
     elif alpha_weight > 0:
-        # Fall back to computational neural (derives bands from system state).
-        # Only for a term that counts — see _neural_fallback_note.
-        neural = get_computational_neural_state(
-            cpu_percent=r.cpu_percent or 0,
-            memory_percent=r.memory_percent or 50,
-            cpu_temp=r.cpu_temp_c
-        )
-        add_component(
-            "computational_alpha",
-            neural.alpha,
-            alpha_weight,
-            source="computational_alpha_fallback",
-        )
+        resolve = neural_fallback or _make_neural_fallback_resolver(r)
+        neural = resolve()
+        if neural is not None:
+            add_component(
+                "computational_alpha",
+                neural.alpha,
+                alpha_weight,
+                source="computational_alpha_fallback",
+            )
+        else:
+            details["computational_alpha"] = {
+                "available": False,
+                "value": None,
+                "configured_weight": round(alpha_weight, 6),
+                "source": "computational_alpha_unavailable",
+            }
     else:
         details["computational_alpha"] = {
             "available": False,
@@ -867,18 +986,20 @@ def _sense_stability(
 
     # Humidity deviation from ideal (calibrated)
     if r.humidity_pct is not None:
+        humidity_weight = _nonneg_weight(cal.stability_weights, "humidity_dev", 0.25)
         humidity_dev = abs(r.humidity_pct - cal.humidity_ideal) / max(1, cal.humidity_ideal)
         humidity_result = min(1, humidity_dev) * salience.get("humidity", 1.0)
         humidity_result = min(1, humidity_result)
-        instability += humidity_result * cal.stability_weights.get("humidity_dev", 0.25)
-        count += cal.stability_weights.get("humidity_dev", 0.25)
+        instability += humidity_result * humidity_weight
+        count += humidity_weight
 
     # Memory pressure = instability
     if r.memory_percent is not None:
+        memory_weight = _nonneg_weight(cal.stability_weights, "memory", 0.3)
         memory_result = (r.memory_percent / 100) * salience.get("memory", 1.0)
         memory_result = min(1, memory_result)
-        instability += memory_result * cal.stability_weights.get("memory", 0.3)
-        count += cal.stability_weights.get("memory", 0.3)
+        instability += memory_result * memory_weight
+        count += memory_weight
 
     # Missing sensors = uncertainty. A frozen channel counts as missing: it is
     # present in the payload and contributing nothing, which is strictly worse
@@ -891,14 +1012,14 @@ def _sense_stability(
         if frozen_channel_count is None else frozen_channel_count
     )
     missing = min(5, missing)
-    missing_weight = cal.stability_weights.get("missing_sensors", 0.2)
+    missing_weight = _nonneg_weight(cal.stability_weights, "missing_sensors", 0.2)
     instability += (missing / 5) * missing_weight
     count += missing_weight
 
     # Barometric pressure: deviations from local normal indicate instability
     # Uses calibrated pressure_ideal (learned or configured for location)
     if r.pressure_hpa is not None:
-        pressure_weight = cal.stability_weights.get("pressure_dev", 0.15)
+        pressure_weight = _nonneg_weight(cal.stability_weights, "pressure_dev", 0.15)
         # ±20 hPa is significant weather change (configurable in future)
         pressure_range = 20.0
         pressure_dev = abs(r.pressure_hpa - cal.pressure_ideal) / pressure_range
@@ -912,20 +1033,15 @@ def _sense_stability(
     # stability view contributes instability under its explicit 0.1 weight.
     # Fallback matches the dict default (was 0.2 vs the dict's 0.1 — a config
     # missing the key silently DOUBLED the weight; #175 trap class).
-    neural_weight = cal.stability_weights.get("neural", 0.1)
-    if r.eeg_theta_power is not None and r.eeg_delta_power is not None:
-        # Invert: low groundedness = high instability
-        neural_groundedness = (r.eeg_theta_power + r.eeg_delta_power) / 2
-        neural_instability = 1.0 - neural_groundedness
-    else:
-        # Absent theta/delta are UNKNOWN, read at full uncertainty — the same
-        # convention as the missing-sensors term above (CLAUDE.md invariant 2).
-        # This used to re-derive the bands from the computational-neural
-        # singleton: in the broker that is the very source whose failure left
-        # them None (sensors/pi.py), it coerced a missing cpu_percent to an idle
-        # 0, and it appended a phantom sample to the shared CPU history that
-        # the next real reading's delta is computed from (#175).
-        neural_instability = 1.0
+    # Each missing band contributes 0.0 groundedness (full uncertainty on its
+    # half, CLAUDE.md invariant 2) while retaining the observed half when only
+    # one of theta/delta is present, without sampling the stateful singleton.
+    neural_weight = _nonneg_weight(cal.stability_weights, "neural", 0.1)
+    theta_val = _finite_unit_band(r.eeg_theta_power)
+    delta_val = _finite_unit_band(r.eeg_delta_power)
+    theta_grounded = theta_val if theta_val is not None else 0.0
+    delta_grounded = delta_val if delta_val is not None else 0.0
+    neural_instability = 1.0 - (theta_grounded + delta_grounded) / 2.0
     instability += neural_instability * neural_weight
     count += neural_weight
 
@@ -937,7 +1053,13 @@ def _sense_stability(
     return round(max(0, min(1, stability)), 3)
 
 
-def _sense_presence(r: SensorReadings, cal: NervousSystemCalibration, *, salience_weights: Optional[Dict[str, float]] = None) -> float:
+def _sense_presence(
+    r: SensorReadings,
+    cal: NervousSystemCalibration,
+    *,
+    salience_weights: Optional[Dict[str, float]] = None,
+    neural_fallback: Any = None,
+) -> float:
     """
     How much capacity/presence does the creature have?
 
@@ -954,19 +1076,19 @@ def _sense_presence(r: SensorReadings, cal: NervousSystemCalibration, *, salienc
     count = 0
 
     if r.disk_percent is not None:
-        weight = cal.presence_weights.get("disk", 0.3125)
+        weight = _nonneg_weight(cal.presence_weights, "disk", 0.3125)
         void += (r.disk_percent / 100) * weight
         count += weight
 
     if r.memory_percent is not None:
-        weight = cal.presence_weights.get("memory", 0.375)
+        weight = _nonneg_weight(cal.presence_weights, "memory", 0.375)
         memory_void = (r.memory_percent / 100) * salience.get("memory", 1.0)
         memory_void = min(1, memory_void)
         void += memory_void * weight
         count += weight
 
     if r.cpu_percent is not None:
-        weight = cal.presence_weights.get("cpu", 0.3125)
+        weight = _nonneg_weight(cal.presence_weights, "cpu", 0.3125)
         cpu_void = (r.cpu_percent / 100) * salience.get("cpu", 1.0)
         cpu_void = min(1, cpu_void)
         void += cpu_void * weight
@@ -976,20 +1098,22 @@ def _sense_presence(r: SensorReadings, cal: NervousSystemCalibration, *, salienc
     # Weight 0.0 by design and fallback 0.0 deliberately (#175): gamma is
     # mostly cpu_percent renamed (r=+0.743), which already has its own door
     # above — and a config predating the key must not resurrect the alias.
-    weight = cal.presence_weights.get("neural", 0.0)
-    if r.eeg_gamma_power is not None:
-        void += r.eeg_gamma_power * weight
+    weight = _nonneg_weight(cal.presence_weights, "neural", 0.0)
+    gamma_val = _finite_unit_band(r.eeg_gamma_power)
+    if gamma_val is not None:
+        void += gamma_val * weight
         count += weight
     elif weight > 0:
-        # Fall back to computational neural (derives bands from system state).
-        # Only for a term that counts — see _neural_fallback_note.
-        neural = get_computational_neural_state(
-            cpu_percent=r.cpu_percent or 0,
-            memory_percent=r.memory_percent or 50,
-            cpu_temp=r.cpu_temp_c
-        )
-        void += neural.gamma * weight
-        count += weight
+        resolve = neural_fallback or _make_neural_fallback_resolver(r)
+        neural = resolve()
+        if neural is not None:
+            void += neural.gamma * weight
+            count += weight
+        else:
+            # Both gamma and valid cpu_percent absent under a positive override:
+            # fail toward unknown (full void on this slice) rather than idle cpu=0.
+            void += 1.0 * weight
+            count += weight
 
     if count == 0:
         return 0.5
