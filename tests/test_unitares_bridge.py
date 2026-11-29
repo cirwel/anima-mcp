@@ -1396,3 +1396,20 @@ def test_agent_paused_detail_only_matches_the_refusal():
     assert agent_paused_detail({"error_code": "AGENT_PAUSED", "success": True}) is None
     assert agent_paused_detail({"action": "pause"}) is None
     assert agent_paused_detail(["AGENT_PAUSED"]) is None
+
+
+def test_agent_paused_wins_over_403_mapping_and_identity_heuristic():
+    """AGENT_PAUSED is classified by its exact error_code before the 403
+    scope/unbound mapping and before the identity-refusal heuristic, as
+    client.ex does."""
+    from anima_mcp.unitares_bridge import parse_rest_tool_response
+
+    paused = {"success": False, "error_code": "AGENT_PAUSED", "error": "held",
+              "error_type": "AgentTokenScope", "error_category": "auth_error"}
+    outer = parse_rest_tool_response(403, json.dumps(paused))
+    assert outer["kind"] == "agent_paused"
+
+    envelope = {"success": True, "result": paused}
+    inner = parse_rest_tool_response(200, json.dumps(envelope))
+    assert inner["kind"] == "agent_paused"
+    assert inner["error"] == "held"

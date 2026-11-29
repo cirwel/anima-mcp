@@ -223,6 +223,19 @@ def parse_rest_tool_response(
     recovery_raw = payload.get("recovery")
     recovery = _redact_secret(recovery_raw, token=token) if recovery_raw else None
 
+    # AGENT_PAUSED is a verdict from a reachable server, whatever the HTTP
+    # status: classify it before the 403/5xx/generic error mapping can turn
+    # it into a scope denial or a transport failure.
+    paused = agent_paused_detail(payload)
+    if paused is not None:
+        return {
+            "kind": "agent_paused",
+            "result": payload,
+            "error": _redact_secret(paused, token=token),
+            "error_type": AGENT_PAUSED_CODE,
+            "recovery": recovery,
+        }
+
     if status == 403 and error_type == "AgentTokenUnbound":
         detail = f"{err_msg} ({recovery})" if recovery else str(err_msg)
         return {
@@ -248,16 +261,6 @@ def parse_rest_tool_response(
             "error_type": error_type or "ServerError",
             "recovery": recovery,
         }
-    if status == 200 and payload.get("success") is False:
-        paused = agent_paused_detail(payload)
-        if paused is not None:
-            return {
-                "kind": "agent_paused",
-                "result": payload,
-                "error": _redact_secret(paused, token=token),
-                "error_type": AGENT_PAUSED_CODE,
-                "recovery": recovery,
-            }
     if status != 200 or payload.get("success") is False:
         if "rate limit" in str(err_msg).lower():
             return {
@@ -286,6 +289,17 @@ def parse_rest_tool_response(
         }
 
     if isinstance(inner, dict):
+        # Exact error_code first, as client.ex does, so a pause message can
+        # never be read as an identity refusal by the heuristic below.
+        paused = agent_paused_detail(inner)
+        if paused is not None:
+            return {
+                "kind": "agent_paused",
+                "result": inner,
+                "error": _redact_secret(paused, token=token),
+                "error_type": AGENT_PAUSED_CODE,
+                "recovery": None,
+            }
         if _is_identity_refusal(inner):
             return {
                 "kind": "unbound",
@@ -295,15 +309,6 @@ def parse_rest_tool_response(
                     token=token,
                 ),
                 "error_type": inner.get("error_code") or "IdentityRefusal",
-                "recovery": None,
-            }
-        paused = agent_paused_detail(inner)
-        if paused is not None:
-            return {
-                "kind": "agent_paused",
-                "result": inner,
-                "error": _redact_secret(paused, token=token),
-                "error_type": AGENT_PAUSED_CODE,
                 "recovery": None,
             }
         if outer_is_error or inner.get("isError") or inner.get("success") is False:

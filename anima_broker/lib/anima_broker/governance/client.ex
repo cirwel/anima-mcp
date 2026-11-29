@@ -624,7 +624,7 @@ defmodule AnimaBroker.Governance.Client do
           # a real pause arrives here, not as the outer shape below. Without
           # this clause it fell to "no action" and tripped the breaker.
           %{"success" => false, "error_code" => "AGENT_PAUSED"} = err ->
-            {:error, {:agent_paused, err["error"] || err["detail"]}}
+            {:error, {:agent_paused, err["error"] || err["detail"] || err["reason"] || "agent paused"}}
 
           _ ->
             case refusal_hint(result) do
@@ -634,7 +634,7 @@ defmodule AnimaBroker.Governance.Client do
         end
 
       {:ok, %{"success" => false, "error_code" => "AGENT_PAUSED"} = err} ->
-        {:error, {:agent_paused, err["error"] || err["detail"]}}
+        {:error, {:agent_paused, err["error"] || err["detail"] || err["reason"] || "agent paused"}}
 
       {:ok, %{"success" => false} = err} ->
         case refusal_hint(err) do

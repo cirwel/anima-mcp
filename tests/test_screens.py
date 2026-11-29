@@ -1147,15 +1147,23 @@ class TestScreenRendererRenderDispatch:
         assert screen_renderer._unitares_agent_id == "test-agent-123"
 
     def test_render_governance_pause(self, screen_renderer, face_state):
-        governance = {"action": "pause"}
+        governance = {"action": "pause", "source": "unitares_ex"}
         screen_renderer.render(face_state=face_state, governance=governance)
         assert screen_renderer._state.governance_paused is True
 
     def test_render_governance_proceed(self, screen_renderer, face_state):
         screen_renderer._state.governance_paused = True
-        governance = {"action": "proceed"}
+        governance = {"action": "proceed", "source": "unitares"}
         screen_renderer.render(face_state=face_state, governance=governance)
         assert screen_renderer._state.governance_paused is False
+
+    def test_sourceless_verdict_changes_nothing(self, screen_renderer, face_state):
+        """Neither local nor UNITARES: no authority to set or clear a pause."""
+        for paused in (True, False):
+            for action in ("pause", "proceed", "guide"):
+                screen_renderer._state.governance_paused = paused
+                screen_renderer.render(face_state=face_state, governance={"action": action})
+                assert screen_renderer._state.governance_paused is paused, (paused, action)
 
     def test_render_governance_guide_clears_pause(self, screen_renderer, face_state):
         """guide is a non-blocking UNITARES verdict: it clears a pause."""

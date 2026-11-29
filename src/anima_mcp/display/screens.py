@@ -125,8 +125,9 @@ class ScreenRenderer(HomeMixin, InfoMixin, MindMixin, MessagesMixin, ArtMixin):
         has no authority over the pause flag in either direction: it never
         sets a pause, and it does not clear a pause a reachable UNITARES set
         (whether that pause still holds is unknown until UNITARES answers).
-        From a reachable UNITARES, pause/halt/reject set the flag and
-        proceed/guide clear it; ``guide`` is a non-blocking verdict.
+        From a reachable UNITARES (``source`` starting ``unitares``),
+        pause/halt/reject set the flag and proceed/guide clear it; ``guide``
+        is a non-blocking verdict. Any other source changes nothing.
         """
         action = governance.get("action", "proceed")
         source = str(governance.get("source") or "").lower()
@@ -136,6 +137,11 @@ class ScreenRenderer(HomeMixin, InfoMixin, MindMixin, MessagesMixin, ArtMixin):
             self._state.governance_offline_reading = (
                 f"local {margin}" if isinstance(margin, str) and margin else "local"
             )
+            return
+        if not source.startswith("unitares"):
+            # Neither local nor UNITARES (malformed or unrecognised): no
+            # authority either way. Fail toward unknown, not toward clearing
+            # a real pause.
             return
         self._state.governance_offline = False
         self._state.governance_offline_reading = ""

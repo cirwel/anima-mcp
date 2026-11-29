@@ -60,7 +60,7 @@ class ArtMixin:
                 fonts = self._get_fonts()
                 font = fonts['giant']
                 draw.text((20, 80), "Governance\nPaused", fill=COLORS.SOFT_ORANGE, font=font)
-                draw.text((20, 160), "UNITARES verdict\nWaiting for proceed", fill=COLORS.TEXT_DIM, font=fonts.get('small', font))
+                draw.text((20, 160), "UNITARES verdict\nWaiting for UNITARES", fill=COLORS.TEXT_DIM, font=fonts.get('small', font))
                 if hasattr(self._display, '_image'):
                     self._display._image = image
                 if hasattr(self._display, '_show'):
