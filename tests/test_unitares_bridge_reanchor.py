@@ -118,6 +118,38 @@ async def test_refusal_with_anchor_reanchors_and_retries(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_refusal_without_anchor_local_fallback_is_offline_not_paused(tmp_path):
+    """The identity-refusal fallback is an offline local reading: never a pause."""
+    bridge, _ = _flow_bridge(tmp_path, with_anchor=False)
+    with patch.object(bridge, "_call_unitares", AsyncMock(side_effect=IdentityRefusedError("refused"))):
+        result = await bridge.check_in(create_test_anima(), create_test_readings())
+    assert result["source"] == "local"
+    assert result["offline"] is True
+    assert result["action"] in ("proceed", "guide")
+    assert "local_reading" in result
+
+
+@pytest.mark.asyncio
+async def test_reanchor_retry_that_meets_agent_paused_is_a_unitares_pause(tmp_path):
+    """After a successful re-anchor, an AGENT_PAUSED retry is a real verdict."""
+    from anima_mcp.unitares_bridge import _AgentPausedError
+
+    bridge, _ = _flow_bridge(tmp_path, with_anchor=True)
+    call_unitares = AsyncMock(
+        side_effect=[IdentityRefusedError("refused"), _AgentPausedError("paused pending review")]
+    )
+    reanchor_resp = {"uuid": GOV_UUID, "continuity_token": "v1.fresh",
+                     "client_session_id": "agent-69a1a4f7-a30"}
+    with patch.object(bridge, "_call_unitares", call_unitares), \
+         patch.object(bridge, "_call_identity_tool", AsyncMock(return_value=reanchor_resp)):
+        result = await bridge.check_in(create_test_anima(), create_test_readings())
+    assert result["action"] == "pause"
+    assert result["source"] == "unitares"
+    assert result["pause_detail"] == "paused pending review"
+    assert bridge._circuit_failures == 0
+
+
+@pytest.mark.asyncio
 async def test_reanchor_uuid_mismatch_refused(tmp_path):
     """Resolving to a DIFFERENT uuid must not be accepted as recovery."""
     bridge, _ = _flow_bridge(tmp_path, with_anchor=True)
