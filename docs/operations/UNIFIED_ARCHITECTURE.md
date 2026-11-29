@@ -93,8 +93,8 @@ older two-instance model was understood:
 - **Inputs**: Mapped anima state (warmth plus Beta/Gamma→E, clarity→I, inverted stability→S, E−I→V). Presence contributes to confidence, not V.
 - **V is standard**: `dV = kappa(E - I)` so V accumulates when energy exceeds integrity
 - **Coherence formula**: Same math, different operating range (V typically [-0.1, 0.1])
-- **Cycle**: Runs when Pi checks in (~180s) → computes margin → returns proceed/pause/halt
-- **This is telemetry**: open-loop, delayed, advisory only (Pi doesn't act on "pause")
+- **Cycle**: Runs when Pi checks in (~180s) → computes margin → returns proceed/guide (and pause/halt only if an operator-enabled actuator applies one)
+- **This is telemetry**: open-loop, delayed, advisory. The server's default posture is observe: inferred pauses are recorded, not applied, so a reachable UNITARES does not pause Lumen. A pause that *is* applied reaches Lumen as an `AGENT_PAUSED` refusal of the check-in; the Pi records it as a `source: "unitares"` pause verdict and stops drawing until a proceed or guide arrives
 
 ### What Connects Them
 
@@ -121,7 +121,7 @@ see the renderer, so it does not claim to carry that state.
 **Response** (Mac → Pi):
 ```
 {
-  action: "proceed" | "pause" | "halt",
+  action: "proceed" | "guide" | "pause" | "halt",
   margin: "comfortable" | "tight" | "critical",
   reason: "State healthy",
   E, I, S, V   ← UNITARES primary response in minimal mode
@@ -132,7 +132,13 @@ The Pi shadow stores the returned vector as `governance_eisv` and the submitted
 vector as `body_eisv_projection`. If a response mode omits UNITARES's vector,
 `governance_eisv` remains null; it is never filled from body input.
 
-**What Pi does with the response**: Logs it. Non-proceed verdicts are logged immediately with DrawingEISV state (if drawing). The drawing engine and LED brightness do not yet act on governance margin — there's no behavioral feedback path.
+**What Pi does with the response**: Logs it, shows it on the info screen, and
+reports its source in `get_health` (governance probe: `verdict_source`
+`unitares` or `local_fallback`). One verdict acts: a pause/halt/reject from a
+reachable UNITARES (in practice an `AGENT_PAUSED` refusal) stops drawing and
+the notepad says "Governance Paused / UNITARES verdict"; proceed or guide
+clears it. The drawing engine and LED brightness do not act on governance
+margin.
 
 ### What's Duplicated vs Shared
 
@@ -148,21 +154,24 @@ vector as `body_eisv_projection`. If a response mode omits UNITARES's vector,
 
 ### Three Verdict Sources
 
-Verdicts ("proceed", "pause", "halt") can come from different places depending on connectivity:
+Decisions can come from different places depending on connectivity:
 
 | Source | Where | When | Behavior |
 |--------|-------|------|----------|
-| **Mac governance** | `dynamics.py` → `scoring.py` | Mac reachable (~180s cycle) | Full governance EISV estimate, calibrated thresholds, almost never pauses Lumen |
-| **Local fallback** | `_local_governance()` in `unitares_bridge.py` | Mac unreachable | Simple Entropy/Integrity threshold checks; Valence is telemetry, not a gate |
+| **Mac governance** | `dynamics.py` → `scoring.py` | Mac reachable (~180s cycle) | Full governance EISV estimate; observe posture by default, so it does not pause Lumen unless an operator-enabled actuator applies a pause (`AGENT_PAUSED`) |
+| **Local reading** | `_local_governance()` in `unitares_bridge.py` | Mac unreachable | Not a verdict. `source: "local"`, `offline: true`, action `proceed` or `guide` (never pause), with the Entropy/Integrity margins in `local_reading`; Valence is telemetry, not a gate. The display shows "offline" and keeps drawing |
 | **DrawingEISV** | `screens.py` | Internal to drawing loop | Not a verdict — drives energy drain and save decisions only |
 
-The local fallback is the primary source of "pause" verdicts for Lumen.
+The local fallback never produces a pause (decision 2026-11-28): an
+unreachable server is an infrastructure outage, not a behavioral judgment,
+and the offline path must not be stricter than the online one. It also has no
+authority to clear a pause UNITARES applied; that waits for UNITARES.
 
 ### What's NOT Connected (Gaps)
 
 1. **No reverse channel**: Mac can't push state changes to Pi (no webhook, no polling)
 2. ~~**Drawing EISV is invisible to governance**~~: **Fixed** — DrawingEISV state now flows to Mac via `sensor_data.drawing_eisv` in the bridge check-in payload (null when not drawing)
-3. **Governance decisions are advisory**: Pi gets "proceed/pause" but has no handler to act on "pause"
+3. **Governance decisions are advisory**: only a pause UNITARES actually applied (`AGENT_PAUSED`) stops drawing; everything else is displayed, not acted on
 4. **Local fallback is a different system**: When Mac is unreachable, Pi uses fixed thresholds in `_local_governance()` — simpler but disconnected from calibration history
 5. **Lumen exempted from stuck detection**: Tagged as "creature/autonomous" so governance never intervenes
 6. **Sensor → anima → EISV mapping is lossy**: the mapper retains Beta/Gamma only as a weighted Energy term; the other neural-band detail is not represented in EISV

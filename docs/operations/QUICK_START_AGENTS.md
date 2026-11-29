@@ -63,7 +63,12 @@ Use this format:
 - `verdict=proceed` + no tight margin -> continue
 - `margin=tight` -> reduce step size, verify sooner, check in after next milestone
 - `verdict=guide` -> adapt approach immediately and log what changed
-- `verdict=pause/reject` -> stop implementation, request dialectic or human review
+- `verdict=pause/reject` -> treat as a strong signal: stop, re-check the work, and
+  request dialectic or human review. Note the server's default posture is
+  **observe**: an inferred pause is recorded and reported, not applied, so your
+  writes are not blocked. A pause that is applied (operator-enabled actuator)
+  shows up as an `AGENT_PAUSED` refusal of your next check-in; that one you
+  cannot proceed past until it is lifted or expires
 
 ### Session End
 
