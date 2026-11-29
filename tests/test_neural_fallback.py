@@ -249,3 +249,111 @@ def test_negative_component_weights_rejected_and_clamped(singleton_forbidden):
     assert _sense_presence(bare, bad) == _sense_presence(banded, bad)
     assert singleton_forbidden == []
 
+
+def test_out_of_domain_bands_and_invalid_cpu_fail_toward_unknown(singleton_forbidden):
+    """Out-of-domain band values (>1 or <0), invalid cpu_percent (<0 or >100),
+    and huge int overflows must be treated as unavailable rather than clamped to 1.0."""
+    # Out-of-domain theta/delta=255 must NOT clamp to 1.0 perfect stability
+    corrupt_high = _sense_stability(
+        _physical(eeg_theta_power=255.0, eeg_delta_power=255.0),
+        CAL,
+        frozen_channel_count=0,
+    )
+    absent = _sense_stability(_physical(), CAL, frozen_channel_count=0)
+    assert corrupt_high == absent
+
+    # Oversized integer band does not raise OverflowError even at weight 0
+    huge_int = _physical(eeg_alpha_power=10**400, eeg_theta_power=10**400)
+    assert _clarity(huge_int) == _clarity(_physical())
+    assert _sense_stability(huge_int, CAL, frozen_channel_count=0) == absent
+
+    # Invalid cpu_percent=-1 under positive clarity neural override does not call singleton
+    bad_cpu = _physical()
+    bad_cpu.cpu_percent = -1.0
+    clarity_cal = NervousSystemCalibration(
+        clarity_weights={
+            "prediction_accuracy": 0.0,
+            "neural": 1.0,
+            "sensor_coverage": 0.0,
+            "world_light": 0.0,
+        }
+    )
+    attr: dict = {}
+    assert (
+        _sense_clarity(
+            bad_cpu,
+            clarity_cal,
+            prediction_accuracy=None,
+            frozen_channel_count=0,
+            external_light_lux=None,
+            attribution=attr,
+        )
+        == 0.5
+    )
+    assert attr["components"]["computational_alpha"]["source"] == "computational_alpha_unavailable"
+
+    # Oversized component weight fails validate() cleanly without OverflowError
+    overflow_cal = NervousSystemCalibration(
+        presence_weights={"disk": 0.4, "memory": 0.3, "cpu": 0.3, "neural": 10**400}
+    )
+    valid, err = overflow_cal.validate()
+    assert valid is False
+    assert err is not None
+    assert singleton_forbidden == []
+
+
+def test_sense_self_samples_fallback_at_most_once_per_tick(monkeypatch):
+    """When warmth, clarity, and presence all carry positive neural overrides on
+    an unbanded reading, sense_self() samples the stateful singleton only once."""
+    from anima_mcp.anima import sense_self
+
+    stub = ComputationalNeuralState(
+        delta=0.9, theta=0.0, alpha=0.9, beta=0.1, gamma=0.4
+    )
+    calls = []
+
+    def _stub(*args, **kwargs):
+        calls.append(kwargs)
+        return stub
+
+    monkeypatch.setattr(anima_mod, "get_computational_neural_state", _stub)
+    cal = NervousSystemCalibration(
+        warmth_weights={"cpu_temp": 0.4, "ambient_temp": 0.4, "neural": 0.2},
+        clarity_weights={
+            "prediction_accuracy": 0.5,
+            "neural": 0.2,
+            "sensor_coverage": 0.15,
+            "world_light": 0.15,
+        },
+        presence_weights={"disk": 0.3, "memory": 0.3, "cpu": 0.2, "neural": 0.2},
+    )
+    sense_self(_physical(), calibration=cal, prediction_accuracy=0.8, external_light_lux=100.0)
+    assert len(calls) == 1
+
+
+def test_config_load_sanitizes_negative_weight_without_wiping_learned_state(tmp_path):
+    """Loading a stored config with a legacy negative component weight clamps
+    only that weight and preserves learned ideals and drawing_thresholds."""
+    import json
+    from anima_mcp.config import AnimaConfig, ConfigManager
+
+    cfg_path = tmp_path / "anima_config.json"
+    raw = AnimaConfig().to_dict()
+    raw["nervous_system"]["humidity_ideal"] = 27.5
+    raw["nervous_system"]["drawing_thresholds"] = {"CURIOSITY_PIVOT_resonance": 0.4361}
+    raw["nervous_system"]["presence_weights"] = {
+        "disk": 0.4,
+        "memory": 0.4,
+        "cpu": 0.3,
+        "neural": -0.1,
+    }
+    cfg_path.write_text(json.dumps(raw))
+
+    loaded = ConfigManager(cfg_path).load(force_reload=True)
+    assert loaded.nervous_system.humidity_ideal == 27.5
+    assert loaded.nervous_system.drawing_thresholds["CURIOSITY_PIVOT_resonance"] == 0.4361
+    assert loaded.nervous_system.presence_weights["neural"] == 0.0
+    valid, err = loaded.validate()
+    assert valid is True, err
+
+
