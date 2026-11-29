@@ -416,17 +416,32 @@ def _extract_governance_eisv(
     be identified as governance state. Missing output remains explicitly
     missing.
     """
+    raw_gov = response.get("raw_governance")
+    raw_gov = raw_gov if isinstance(raw_gov, dict) else {}
+    state_sum = response.get("state_summary")
+    state_sum = state_sum if isinstance(state_sum, dict) else {}
     metrics = response.get("metrics")
+    raw_metrics = raw_gov.get("metrics")
     candidates = [
         response.get("primary_eisv"),
         metrics.get("primary_eisv") if isinstance(metrics, dict) else None,
+        raw_gov.get("primary_eisv"),
+        raw_metrics.get("primary_eisv") if isinstance(raw_metrics, dict) else None,
         metrics,
+        raw_metrics,
         response,
+        raw_gov,
+        state_sum,
         response.get("eisv"),
+        raw_gov.get("eisv"),
     ]
-    source = response.get("primary_eisv_source")
-    if not source and isinstance(metrics, dict):
-        source = metrics.get("primary_eisv_source")
+    source = (
+        response.get("primary_eisv_source")
+        or (metrics.get("primary_eisv_source") if isinstance(metrics, dict) else None)
+        or raw_gov.get("primary_eisv_source")
+        or (raw_metrics.get("primary_eisv_source") if isinstance(raw_metrics, dict) else None)
+        or state_sum.get("primary_eisv_source")
+    )
     for candidate in candidates:
         vector = _validated_eisv_vector(candidate)
         if vector is not None:
@@ -1448,14 +1463,16 @@ class UnitaresBridge:
                     raise _AgentPausedError(rest_resp["error"])
                 raise Exception(rest_resp["error"])
 
-            # MCP JSON-RPC request
+            # MCP JSON-RPC request: request response_mode="full" on sync_state
+            # so raw_governance carries UNITARES's inferred EISV and margin for
+            # Lumen's display regardless of sync_state's default envelope/receipt mode.
             mcp_request = {
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "tools/call",
                 "params": {
                     "name": "sync_state",  # advertised alias; raw twin dropped from wire (unitares c737b24c)
-                    "arguments": update_arguments
+                    "arguments": {**update_arguments, "response_mode": "full"},
                 }
             }
             
@@ -1581,29 +1598,69 @@ class UnitaresBridge:
         governance_result: Dict[str, Any],
         body_projection: BodyEISVProjection,
     ) -> Dict[str, Any]:
-        """Validate action/margin from a decoded UNITARES check-in payload."""
+        """Validate action/margin from a decoded UNITARES check-in payload.
+
+        Supports canonical process_agent_update payloads, sync_state experience
+        envelopes (with or without raw_governance), and sync_state.receipt.v1.
+        """
         logger.debug("Response keys: %s", list(governance_result.keys()))
+        raw_gov = governance_result.get("raw_governance")
+        raw_gov = raw_gov if isinstance(raw_gov, dict) else {}
+        act_sum = governance_result.get("action_summary")
+        act_sum = act_sum if isinstance(act_sum, dict) else {}
+        state_sum = governance_result.get("state_summary")
+        state_sum = state_sum if isinstance(state_sum, dict) else {}
+        decision = raw_gov.get("decision")
+        if not isinstance(decision, dict):
+            decision = governance_result.get("decision")
+        decision = decision if isinstance(decision, dict) else {}
+        sig = governance_result.get("agent_signature")
+        sig = sig if isinstance(sig, dict) else {}
+        raw_sig = raw_gov.get("agent_signature")
+        raw_sig = raw_sig if isinstance(raw_sig, dict) else {}
+
         bound_id = (
             governance_result.get("resolved_agent_id")
-            or governance_result.get("agent_signature", {}).get("agent_id")
-            or governance_result.get("agent_signature", {}).get("uuid")
+            or raw_gov.get("resolved_agent_id")
+            or sig.get("agent_id")
+            or raw_sig.get("agent_id")
+            or sig.get("uuid")
+            or raw_sig.get("uuid")
+            or governance_result.get("agent_uuid")
         )
         logger.debug("Bound to agent: %s", bound_id[:8] if bound_id else "not specified")
 
-        action = governance_result.get("action")
+        action = (
+            governance_result.get("action")
+            or act_sum.get("action")
+            or state_sum.get("action")
+            or decision.get("action")
+        )
         if not isinstance(action, str) or not action.strip():
             raise Exception(
                 "UNITARES check-in returned no action "
                 f"(keys: {sorted(str(k) for k in governance_result)}); "
                 "not a verdict"
             )
-        margin = governance_result.get("margin")
+        margin = (
+            governance_result.get("margin")
+            or state_sum.get("margin")
+            or decision.get("margin")
+            or raw_gov.get("margin")
+        )
         if not isinstance(margin, str) or not margin.strip():
             margin = None
+        reason = (
+            governance_result.get("reason")
+            or act_sum.get("reason")
+            or decision.get("reason")
+            or raw_gov.get("reason")
+            or "Governance check completed"
+        )
         return {
             "action": action,
             "margin": margin,
-            "reason": governance_result.get("reason", "Governance check completed"),
+            "reason": reason,
             "source": "unitares",
             "unitares_agent_id": bound_id,
             "raw_response": governance_result,
