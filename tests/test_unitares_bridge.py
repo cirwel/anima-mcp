@@ -1413,3 +1413,132 @@ def test_agent_paused_wins_over_403_mapping_and_identity_heuristic():
     inner = parse_rest_tool_response(200, json.dumps(envelope))
     assert inner["kind"] == "agent_paused"
     assert inner["error"] == "held"
+
+
+@pytest.mark.asyncio
+async def test_mcp_sync_state_requests_full_mode_and_unwraps_raw_governance():
+    """MCP /mcp sync_state requests response_mode='full' and extracts EISV/margin from raw_governance."""
+    bridge = UnitaresBridge(unitares_url="http://localhost:8767/mcp", agent_id="agent-123")
+    bridge.set_session_id("sess-1")
+
+    sync_full_envelope = {
+        "success": True,
+        "tool": "sync_state",
+        "agent_uuid": "uuid-full-1",
+        "action_summary": {"action": "proceed", "sub_action": "guide", "reason": "Narrow scope"},
+        "state_summary": {"action": "proceed", "margin": "tight"},
+        "raw_governance": {
+            "decision": {"action": "proceed", "sub_action": "guide", "reason": "Narrow scope", "margin": "tight"},
+            "metrics": {
+                "E": 0.74,
+                "I": 0.81,
+                "S": 0.19,
+                "V": -0.03,
+                "primary_eisv_source": "behavioral",
+            },
+            "agent_signature": {"agent_id": "Lumen_Pi", "uuid": "uuid-full-1"},
+        },
+    }
+    mcp_result = json.dumps(
+        {"result": {"content": [{"type": "text", "text": json.dumps(sync_full_envelope)}]}}
+    )
+    mock_session = AsyncMock()
+    mock_session.post = MagicMock(return_value=_mock_http_response(body=mcp_result))
+
+    anima = create_test_anima()
+    readings = create_test_readings()
+    eisv = EISVMetrics(energy=0.5, integrity=0.6, entropy=0.2, valence=0.1)
+
+    with patch.object(bridge, "_get_session", return_value=mock_session), patch(
+        "anima_mcp.unitares_bridge.estimate_complexity", return_value=0.2
+    ), patch(
+        "anima_mcp.unitares_bridge.generate_status_text", return_value="status"
+    ), patch(
+        "anima_mcp.unitares_bridge.compute_ethical_drift", return_value=0.01
+    ), patch(
+        "anima_mcp.unitares_bridge.compute_confidence", return_value=0.8
+    ):
+        decision = await bridge._call_unitares(anima, readings, eisv)
+
+    posted = mock_session.post.call_args.kwargs["json"]
+    assert posted["params"]["name"] == "sync_state"
+    assert posted["params"]["arguments"]["response_mode"] == "full"
+    assert decision["action"] == "proceed"
+    assert decision["margin"] == "tight"
+    assert decision["reason"] == "Narrow scope"
+    assert decision["unitares_agent_id"] == "Lumen_Pi"
+    assert decision["governance_eisv"] == {"E": 0.74, "I": 0.81, "S": 0.19, "V": -0.03}
+    assert decision["governance_eisv_source"] == "behavioral"
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_action", "expected_reason", "expected_margin"),
+    [
+        (
+            {
+                "success": True,
+                "tool": "sync_state",
+                "schema": "sync_state.receipt.v1",
+                "action": "proceed",
+                "risk_score": 0.18,
+                "checkpoint": {"checkpoint_id": "cp-1", "seq": 1, "status": "accepted"},
+            },
+            "proceed",
+            "Governance check completed",
+            None,
+        ),
+        (
+            {
+                "success": True,
+                "tool": "sync_state",
+                "schema": "sync_state.receipt.v1",
+                "action": "pause",
+                "sub_action": "reject",
+                "risk_score": 0.82,
+                "reason": "Risk crossed the pause threshold.",
+                "checkpoint": {"checkpoint_id": "cp-2", "seq": 2, "status": "accepted"},
+            },
+            "pause",
+            "Risk crossed the pause threshold.",
+            None,
+        ),
+        (
+            {
+                "success": True,
+                "tool": "sync_state",
+                "action_summary": {"action": "proceed", "reason": "Healthy margin"},
+                "state_summary": {"action": "proceed", "margin": "comfortable"},
+            },
+            "proceed",
+            "Healthy margin",
+            "comfortable",
+        ),
+    ],
+)
+def test_build_verdict_from_payload_accepts_receipt_and_bounded_envelopes(
+    payload, expected_action, expected_reason, expected_margin
+):
+    bridge = UnitaresBridge(unitares_url="http://localhost:8767/mcp", agent_id="agent-123")
+    eisv = EISVMetrics(energy=0.5, integrity=0.6, entropy=0.2, valence=0.1)
+    verdict = bridge._build_verdict_from_payload(payload, eisv)
+    assert verdict["action"] == expected_action
+    assert verdict["reason"] == expected_reason
+    assert verdict["margin"] == expected_margin
+    assert verdict["governance_eisv"] is None
+    assert verdict["governance_eisv_source"] == "not_returned_by_unitares"
+
+
+def test_extract_governance_eisv_pairs_source_with_winning_container():
+    """Incomplete outer candidate with source A must not taint valid raw_governance vector from source B."""
+    from anima_mcp.unitares_bridge import _extract_governance_eisv
+
+    payload = {
+        "metrics": {"primary_eisv": {"E": 0.7}, "primary_eisv_source": "outer_stale"},
+        "raw_governance": {
+            "primary_eisv": {"E": 0.74, "I": 0.81, "S": 0.19, "V": -0.03},
+            "primary_eisv_source": "behavioral",
+        },
+    }
+    vec, source = _extract_governance_eisv(payload)
+    assert vec == {"E": 0.74, "I": 0.81, "S": 0.19, "V": -0.03}
+    assert source == "behavioral"
