@@ -1025,7 +1025,7 @@ Projects anima into body EISV telemetry: Warmth→Energy proxy, Clarity→Integr
 
 Runtime payloads use `body_anima`, `body_eisv_projection`, `drawing_eisv`, and `governance_eisv`. Bare `anima` and `eisv` are compatibility aliases and must carry provenance.
 
-Local fallback (`_local_governance()`) runs simple threshold checks when Mac unreachable — more trigger-happy.
+Local fallback (`_local_governance()`) is an offline local reading when Mac is unreachable: `source: "local"`, `offline: true`, action `proceed`/`guide`, **never `pause`** (2026-11-28; it used to pause on the entropy/integrity cuts, which made an outage stricter than a reachable server in observe posture). Only a real UNITARES `AGENT_PAUSED` refusal stops drawing; the bridge classifies it as a `source: "unitares"` pause and it does not count against the circuit breaker.
 Server syncs `_ctx.last_governance_decision` from SHM when `governance_at` is within `SHM_GOVERNANCE_STALE_SECONDS` (210s).
 
 ### Reading Lumen's own ranges

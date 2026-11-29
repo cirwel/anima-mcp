@@ -205,6 +205,8 @@ class TestScreenState:
     def test_default_governance_paused(self):
         state = ScreenState()
         assert state.governance_paused is False
+        assert state.governance_offline is False
+        assert state.governance_offline_reading == ""
 
 
 # ---------------------------------------------------------------------------
@@ -1145,15 +1147,134 @@ class TestScreenRendererRenderDispatch:
         assert screen_renderer._unitares_agent_id == "test-agent-123"
 
     def test_render_governance_pause(self, screen_renderer, face_state):
-        governance = {"action": "pause"}
+        governance = {"action": "pause", "source": "unitares_ex"}
         screen_renderer.render(face_state=face_state, governance=governance)
         assert screen_renderer._state.governance_paused is True
 
     def test_render_governance_proceed(self, screen_renderer, face_state):
         screen_renderer._state.governance_paused = True
-        governance = {"action": "proceed"}
+        governance = {"action": "proceed", "source": "unitares"}
         screen_renderer.render(face_state=face_state, governance=governance)
         assert screen_renderer._state.governance_paused is False
+
+    def test_sourceless_verdict_changes_nothing(self, screen_renderer, face_state):
+        """Neither local nor UNITARES: no authority to set or clear a pause."""
+        for paused in (True, False):
+            for action in ("pause", "proceed", "guide"):
+                screen_renderer._state.governance_paused = paused
+                screen_renderer.render(face_state=face_state, governance={"action": action})
+                assert screen_renderer._state.governance_paused is paused, (paused, action)
+
+    def test_render_governance_guide_clears_pause(self, screen_renderer, face_state):
+        """guide is a non-blocking UNITARES verdict: it clears a pause."""
+        screen_renderer._state.governance_paused = True
+        governance = {"action": "guide", "source": "unitares_ex"}
+        screen_renderer.render(face_state=face_state, governance=governance)
+        assert screen_renderer._state.governance_paused is False
+
+    def test_local_reading_never_sets_pause(self, screen_renderer, face_state):
+        """Even a legacy local "pause" (pre-fix shape) is an offline reading."""
+        for action in ("pause", "halt", "reject", "guide", "proceed"):
+            screen_renderer._state.governance_paused = False
+            governance = {"action": action, "source": "local", "margin": "critical"}
+            screen_renderer.render(face_state=face_state, governance=governance)
+            assert screen_renderer._state.governance_paused is False, action
+            assert screen_renderer._state.governance_offline is True
+            assert screen_renderer._state.governance_offline_reading == "local critical"
+
+    def test_offline_marker_without_source_is_offline(self, screen_renderer, face_state):
+        governance = {"action": "pause", "offline": True}
+        screen_renderer.render(face_state=face_state, governance=governance)
+        assert screen_renderer._state.governance_paused is False
+        assert screen_renderer._state.governance_offline is True
+        assert screen_renderer._state.governance_offline_reading == "local"
+
+    def test_local_reading_does_not_clear_a_unitares_pause(self, screen_renderer, face_state):
+        """An offline reading has no authority over a server pause either way."""
+        screen_renderer.render(
+            face_state=face_state,
+            governance={"action": "pause", "source": "unitares", "reason": "agent_paused"},
+        )
+        assert screen_renderer._state.governance_paused is True
+        screen_renderer.render(
+            face_state=face_state,
+            governance={"action": "proceed", "source": "local", "margin": "comfortable"},
+        )
+        assert screen_renderer._state.governance_paused is True
+        assert screen_renderer._state.governance_offline is True
+        # UNITARES answers again: offline clears, and its verdict decides.
+        screen_renderer.render(
+            face_state=face_state,
+            governance={"action": "proceed", "source": "unitares_ex"},
+        )
+        assert screen_renderer._state.governance_paused is False
+        assert screen_renderer._state.governance_offline is False
+        assert screen_renderer._state.governance_offline_reading == ""
+
+    def test_unitares_pause_sets_pause(self, screen_renderer, face_state):
+        screen_renderer.render(
+            face_state=face_state,
+            governance={"action": "pause", "source": "unitares_ex"},
+        )
+        assert screen_renderer._state.governance_paused is True
+        assert screen_renderer._state.governance_offline is False
+
+
+class TestNotepadGovernanceDisplay:
+    """The notepad keeps drawing offline; only a UNITARES pause stops it."""
+
+    def _drawn_texts(self, screen_renderer, monkeypatch):
+        from PIL import ImageDraw
+
+        texts = []
+        real_text = ImageDraw.ImageDraw.text
+
+        def spy(self, xy, text, *args, **kwargs):
+            texts.append(text)
+            return real_text(self, xy, text, *args, **kwargs)
+
+        monkeypatch.setattr(ImageDraw.ImageDraw, "text", spy)
+        return texts
+
+    def test_offline_notepad_keeps_drawing_and_labels_offline(self, screen_renderer, monkeypatch):
+        from conftest import make_anima
+
+        screen_renderer._apply_governance_verdict(
+            {"action": "guide", "source": "local", "offline": True, "margin": "warning"}
+        )
+        texts = self._drawn_texts(screen_renderer, monkeypatch)
+        drew = MagicMock()
+        monkeypatch.setattr(screen_renderer, "_lumen_draw", drew)
+        screen_renderer._render_notepad(make_anima())
+
+        assert drew.called, "drawing must continue while offline"
+        assert any("offline" in t and "local warning" in t for t in texts), texts
+        assert not any("Paused" in t for t in texts), texts
+
+    def test_offline_label_is_not_baked_into_the_cached_canvas(self, screen_renderer, monkeypatch):
+        from conftest import make_anima
+
+        monkeypatch.setattr(screen_renderer, "_lumen_draw", MagicMock())
+        screen_renderer._render_notepad(make_anima())
+        cached_before = screen_renderer._canvas._cached_image.copy()
+        screen_renderer._apply_governance_verdict({"action": "proceed", "source": "local"})
+        screen_renderer._render_notepad(make_anima())
+        assert list(screen_renderer._canvas._cached_image.getdata()) == list(cached_before.getdata())
+
+    def test_unitares_pause_stops_drawing_and_says_so(self, screen_renderer, monkeypatch):
+        from conftest import make_anima
+
+        screen_renderer._apply_governance_verdict(
+            {"action": "pause", "source": "unitares", "reason": "agent_paused"}
+        )
+        texts = self._drawn_texts(screen_renderer, monkeypatch)
+        drew = MagicMock()
+        monkeypatch.setattr(screen_renderer, "_lumen_draw", drew)
+        screen_renderer._render_notepad(make_anima())
+
+        assert not drew.called
+        assert any("Paused" in t for t in texts), texts
+        assert any("UNITARES" in t for t in texts), texts
 
 
 class TestSlowRenderPhaseBreakdown:

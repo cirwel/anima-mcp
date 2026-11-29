@@ -127,6 +127,29 @@ class TestServerGovernanceFallback:
         assert result is None
 
     @pytest.mark.asyncio
+    async def test_unreachable_unitares_fallback_never_pauses(self):
+        """With UNITARES unreachable, the server fallback's decision is an
+        offline local reading: proceed/guide, never pause, even for a body
+        far past the local reference cuts."""
+        from anima_mcp.loop_phases import server_governance_fallback
+        from anima_mcp.unitares_bridge import UnitaresBridge
+
+        bridge = UnitaresBridge(unitares_url=None)
+        make_ctx()
+        store = MagicMock()
+        store.get_identity.return_value = make_identity()
+        strained = make_anima(warmth=0.5, clarity=0.1, stability=0.05, presence=0.5)
+
+        with patch("anima_mcp.accessors._get_server_bridge", return_value=bridge), \
+             patch("anima_mcp.accessors._get_store", return_value=store):
+            result = await server_governance_fallback(strained, make_readings())
+
+        assert result["source"] == "local"
+        assert result["offline"] is True
+        assert result["action"] == "guide"
+        assert result["local_reading"]["crossed"]
+
+    @pytest.mark.asyncio
     async def test_includes_drawing_eisv_when_available(self):
         """Fallback passes drawing EISV from screen renderer."""
         from anima_mcp.loop_phases import server_governance_fallback

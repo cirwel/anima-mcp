@@ -367,6 +367,80 @@ def test_day_summary_writer_health_probe_registration(monkeypatch):
     }
 
 
+class TestGovernanceVerdictHealth:
+    """The governance probe reports the verdict's source, not "ok" regardless."""
+
+    def test_unitares_verdicts_are_ok(self):
+        from anima_mcp.lifecycle import governance_verdict_health
+
+        for source in ("unitares", "unitares_ex"):
+            details = governance_verdict_health({"action": "proceed", "source": source})
+            assert details["ok"] is True
+            assert details["verdict_source"] == "unitares"
+            assert details["source"] == source
+            assert details["offline"] is False
+
+    def test_real_unitares_pause_is_reachable_not_degraded(self):
+        from anima_mcp.lifecycle import governance_verdict_health
+
+        details = governance_verdict_health(
+            {"action": "pause", "source": "unitares", "reason": "agent_paused"}
+        )
+        assert details["ok"] is True
+        assert details["action"] == "pause"
+
+    def test_local_fallback_is_not_ok_and_names_itself(self):
+        from anima_mcp.lifecycle import governance_verdict_health
+
+        reading = {"entropy": 0.7, "integrity": 0.6, "margins": {"risk": -0.1, "coherence": 0.2},
+                   "crossed": ["risk"]}
+        details = governance_verdict_health(
+            {"action": "guide", "source": "local", "offline": True, "margin": "critical",
+             "local_reading": reading},
+            # A stale Elixir slice in SHM must not make it look healthy.
+            {"action": "proceed", "source": "unitares_ex"},
+        )
+        assert details["ok"] is False
+        assert details["state"] == "local_fallback"
+        assert details["verdict_source"] == "local_fallback"
+        assert details["offline"] is True
+        assert details["action"] == "guide"
+        assert details["local_reading"] == reading
+
+    def test_nothing_or_unknown_source_is_unknown(self):
+        from anima_mcp.lifecycle import governance_verdict_health
+
+        assert governance_verdict_health(None)["state"] == "unknown"
+        assert governance_verdict_health(None)["ok"] is False
+        assert governance_verdict_health({"action": "proceed"})["state"] == "unknown"
+        assert governance_verdict_health({"action": "proceed"})["ok"] is False
+
+    def test_shm_is_used_only_when_there_is_no_decision_yet(self):
+        from anima_mcp.lifecycle import governance_verdict_health
+
+        details = governance_verdict_health(None, {"action": "proceed", "source": "unitares_ex"})
+        assert details["ok"] is True
+
+    def test_registered_probe_reads_the_effective_decision(self, monkeypatch):
+        registrations, state = _register_real_probes(
+            monkeypatch, shm={"governance": {"action": "proceed", "source": "unitares_ex"}}
+        )
+        probe = registrations["governance"][0]
+        ctx_ref._ctx.last_governance_decision = {
+            "action": "proceed", "source": "local", "offline": True, "margin": "tight",
+        }
+        details = probe()
+        assert details["ok"] is False
+        assert details["verdict_source"] == "local_fallback"
+
+        ctx_ref._ctx.last_governance_decision = {"action": "proceed", "source": "unitares_ex"}
+        assert probe()["ok"] is True
+
+        ctx_ref._ctx.last_governance_decision = None
+        state["shm"] = None
+        assert probe()["state"] == "unknown"
+
+
 def test_outbound_heartbeat_is_registered_as_probe_only(monkeypatch):
     from anima_mcp import health, lifecycle
 

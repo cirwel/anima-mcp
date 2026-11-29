@@ -100,12 +100,15 @@ async def test_local_governance_fallback():
     assert "reason" in decision
     assert "eisv" in decision
     assert decision["source"] == "local"
-    assert decision["action"] in ["proceed", "pause", "halt"]
+    assert decision["offline"] is True
+    assert decision["unitares_reachable"] is False
+    # The offline local reading never pauses Lumen.
+    assert decision["action"] in ["proceed", "guide"]
 
 
 @pytest.mark.asyncio
 async def test_local_governance_high_entropy():
-    """Test local governance pauses on high entropy."""
+    """High entropy offline is a visible guide reading, never a pause."""
     bridge = UnitaresBridge(unitares_url=None)
     
     # Low stability = high entropy
@@ -120,14 +123,22 @@ async def test_local_governance_high_entropy():
     
     decision = await bridge.check_in(anima, readings)
     
-    # High entropy should trigger pause (local governance calls this "risk")
-    assert decision["action"] == "pause"
+    # High entropy past the reference cut: guide, not pause (an outage is not
+    # a behavioral judgment; a reachable UNITARES in observe would not pause).
+    assert decision["action"] == "guide"
+    assert decision["source"] == "local"
+    assert decision["offline"] is True
     assert "risk" in decision["reason"].lower()
+    # The local reading stays visible in the payload.
+    reading = decision["local_reading"]
+    assert reading["crossed"] == ["risk"]
+    assert reading["margins"]["risk"] < 0
+    assert reading["entropy"] == decision["body_eisv_projection"]["S"]
 
 
 @pytest.mark.asyncio
 async def test_local_governance_low_integrity():
-    """Test local governance pauses on low integrity."""
+    """Low integrity offline is a visible guide reading, never a pause."""
     bridge = UnitaresBridge(unitares_url=None)
     
     # Low clarity = low integrity
@@ -142,9 +153,12 @@ async def test_local_governance_low_integrity():
 
     decision = await bridge.check_in(anima, readings)
 
-    # Low integrity should trigger pause
-    assert decision["action"] == "pause"
+    # Low integrity past the reference cut: guide, not pause
+    assert decision["action"] == "guide"
+    assert decision["offline"] is True
     assert "coherence" in decision["reason"].lower()
+    assert "coherence" in decision["local_reading"]["crossed"]
+    assert decision["local_reading"]["margins"]["coherence"] < 0
 
 
 @pytest.mark.asyncio
@@ -167,6 +181,42 @@ async def test_local_governance_comfortable():
     # Healthy state should proceed
     assert decision["action"] == "proceed"
     assert decision["margin"] in ["comfortable", "tight"]
+    assert decision["offline"] is True
+    assert decision["local_reading"]["crossed"] == []
+
+
+def test_local_governance_never_pauses_across_the_state_space():
+    """No body projection, however extreme, makes the offline path pause."""
+    from anima_mcp.eisv_mapper import EISVMetrics
+
+    bridge = UnitaresBridge(unitares_url=None)
+    for entropy in (0.0, 0.3, 0.59, 0.61, 0.7, 1.0):
+        for integrity in (0.0, 0.3, 0.39, 0.41, 0.8, 1.0):
+            projection = EISVMetrics(
+                energy=0.5, integrity=integrity, entropy=entropy, valence=0.0
+            )
+            decision = bridge._local_governance(
+                create_test_anima(), create_test_readings(), projection, error="down"
+            )
+            assert decision["action"] in ("proceed", "guide"), (entropy, integrity)
+            assert decision["source"] == "local"
+            assert decision["offline"] is True
+            crossed = entropy > 0.60 or integrity < 0.40
+            assert (decision["action"] == "guide") is crossed
+            assert "UNITARES unavailable: down" in decision["reason"]
+
+
+def test_local_governance_thresholds_are_unchanged():
+    """The reference cuts keep their values (no new or moved thresholds)."""
+    from anima_mcp.eisv_mapper import EISVMetrics
+
+    bridge = UnitaresBridge(unitares_url=None)
+    projection = EISVMetrics(energy=0.5, integrity=0.5, entropy=0.5, valence=0.0)
+    decision = bridge._local_governance(
+        create_test_anima(), create_test_readings(), projection
+    )
+    assert decision["local_reading"]["margins"] == {"risk": 0.1, "coherence": 0.1}
+    assert decision["margin"] == "tight"
 
 
 @pytest.mark.asyncio
@@ -1214,3 +1264,152 @@ async def test_rest_parse_iserror_json_and_token_redaction_and_outcome_cooldown(
         assert await bridge.report_outcome("drawing_completed") is False
     mock_session.post.assert_not_called()
     assert bridge._circuit_open_until == deadline
+
+
+# ---------------------------------------------------------------------------
+# AGENT_PAUSED is a real UNITARES verdict (Elixir client parity). It used to
+# fall into the generic exception branch: counted as a circuit-breaker
+# failure, reset the session, and answered with the local fallback, so a
+# real pause looked like an outage.
+# ---------------------------------------------------------------------------
+
+_PAUSED_PAYLOAD = {
+    "success": False,
+    "error": "Agent is paused - check-ins and new shared-memory entries are refused",
+    "error_code": "AGENT_PAUSED",
+    "details": {"status": "paused"},
+}
+
+
+@pytest.mark.asyncio
+async def test_mcp_agent_paused_is_a_unitares_pause_not_a_failure():
+    bridge, decision, harvest = await _check_in_with_payload(json.dumps(_PAUSED_PAYLOAD))
+
+    assert decision["action"] == "pause"
+    assert decision["source"] == "unitares"
+    assert decision["offline"] is False
+    assert decision["error_code"] == "AGENT_PAUSED"
+    assert "paused" in decision["pause_detail"]
+    # A paused Lumen is not published as comfortable.
+    assert decision["margin"] is None
+    assert bridge._circuit_failures == 0
+    assert bridge._circuit_open_until == 0.0
+
+
+@pytest.mark.asyncio
+async def test_mcp_agent_paused_does_not_reset_prior_breaker_count():
+    """Elixir parity: a pause neither counts as a failure nor resets the count."""
+    bridge = UnitaresBridge(unitares_url="http://localhost:8767/mcp", agent_id="agent-123")
+    bridge._circuit_failures = 1
+    mock_session = AsyncMock()
+    mock_session.post = MagicMock(
+        return_value=_mock_http_response(body=_tool_result(_PAUSED_PAYLOAD))
+    )
+    reset = AsyncMock()
+    with patch.object(bridge, "check_availability", AsyncMock(return_value=True)), \
+         patch.object(bridge, "_get_session", return_value=mock_session), \
+         patch.object(bridge, "_reset_session", reset), \
+         patch.object(bridge, "_harvest_anchor", AsyncMock()):
+        decision = await bridge.check_in(create_test_anima(), create_test_readings())
+
+    assert decision["action"] == "pause"
+    assert bridge._circuit_failures == 1
+    reset.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_mcp_agent_paused_inside_is_error_is_still_a_pause():
+    bridge = UnitaresBridge(unitares_url="http://localhost:8767/mcp", agent_id="agent-123")
+    mock_session = AsyncMock()
+    mock_session.post = MagicMock(
+        return_value=_mock_http_response(body=_tool_result(_PAUSED_PAYLOAD, is_error=True))
+    )
+    with patch.object(bridge, "check_availability", AsyncMock(return_value=True)), \
+         patch.object(bridge, "_get_session", return_value=mock_session), \
+         patch.object(bridge, "_reset_session", AsyncMock()), \
+         patch.object(bridge, "_harvest_anchor", AsyncMock()):
+        decision = await bridge.check_in(create_test_anima(), create_test_readings())
+
+    assert decision["action"] == "pause"
+    assert decision["source"] == "unitares"
+    assert bridge._circuit_failures == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "envelope",
+    [
+        # What UNITARES's REST route emits: the tool's error_response inside
+        # the result of a success:true envelope (_build_http_tool_response).
+        {"name": "process_agent_update", "success": True, "result": _PAUSED_PAYLOAD},
+        # The outer shape the Elixir client matches.
+        dict(_PAUSED_PAYLOAD),
+    ],
+    ids=["inner_result", "outer_envelope"],
+)
+async def test_rest_agent_paused_is_a_unitares_pause_not_a_failure(envelope):
+    bridge = UnitaresBridge(
+        unitares_url="https://gov.cirwel.org/v1/tools/call",
+        agent_id="agent-123",
+        auth_token="tok-abc",
+    )
+    mock_session = MagicMock()
+    mock_session.post = MagicMock(return_value=_mock_http_response(body=json.dumps(envelope)))
+    reset = AsyncMock()
+    with patch.object(bridge, "check_availability", AsyncMock(return_value=True)), \
+         patch.object(bridge, "_get_session", return_value=mock_session), \
+         patch.object(bridge, "_reset_session", reset), \
+         patch.object(bridge, "_harvest_anchor", AsyncMock()):
+        decision = await bridge.check_in(create_test_anima(), create_test_readings())
+
+    assert decision["action"] == "pause"
+    assert decision["source"] == "unitares"
+    assert decision["margin"] is None
+    assert bridge._circuit_failures == 0
+    assert bridge._circuit_open_until == 0.0
+    assert bridge._auth_state == "ok"
+    reset.assert_not_awaited()
+
+
+def test_parse_rest_tool_response_classifies_agent_paused():
+    from anima_mcp.unitares_bridge import parse_rest_tool_response
+
+    inner = parse_rest_tool_response(
+        200, json.dumps({"success": True, "result": _PAUSED_PAYLOAD})
+    )
+    outer = parse_rest_tool_response(200, json.dumps(_PAUSED_PAYLOAD))
+    other = parse_rest_tool_response(
+        200,
+        json.dumps({"success": True, "result": {"success": False, "error_code": "AGENT_ARCHIVED"}}),
+    )
+    assert inner["kind"] == "agent_paused"
+    assert outer["kind"] == "agent_paused"
+    assert inner["error_type"] == outer["error_type"] == "AGENT_PAUSED"
+    assert other["kind"] == "refused"
+
+
+def test_agent_paused_detail_only_matches_the_refusal():
+    from anima_mcp.unitares_bridge import agent_paused_detail
+
+    assert agent_paused_detail(_PAUSED_PAYLOAD).startswith("Agent is paused")
+    assert agent_paused_detail({"error_code": "AGENT_PAUSED"}) == "agent paused"
+    assert agent_paused_detail({"error_code": "AGENT_PAUSED", "success": True}) is None
+    assert agent_paused_detail({"action": "pause"}) is None
+    assert agent_paused_detail(["AGENT_PAUSED"]) is None
+
+
+def test_agent_paused_wins_over_403_mapping_and_identity_heuristic():
+    """AGENT_PAUSED is classified by its exact error_code before the 403
+    scope/unbound mapping and before the identity-refusal heuristic, as
+    client.ex does."""
+    from anima_mcp.unitares_bridge import parse_rest_tool_response
+
+    paused = {"success": False, "error_code": "AGENT_PAUSED", "error": "held",
+              "error_type": "AgentTokenScope", "error_category": "auth_error"}
+    outer = parse_rest_tool_response(403, json.dumps(paused))
+    assert outer["kind"] == "agent_paused"
+
+    envelope = {"success": True, "result": paused}
+    inner = parse_rest_tool_response(200, json.dumps(envelope))
+    assert inner["kind"] == "agent_paused"
+    assert inner["error"] == "held"

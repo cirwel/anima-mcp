@@ -673,7 +673,9 @@ class InfoMixin:
                 a_color     = action_colors.get(action, MUTED)
                 is_unitares = "unitares" in (source or "").lower()
                 src_color   = C_OK if is_unitares else C_WARN
-                src_label   = "UNITARES" if is_unitares else "local"
+                # Not unitares = UNITARES unreachable: the verdict is Lumen's
+                # own local reading, so say "offline", not a peer authority.
+                src_label   = "UNITARES" if is_unitares else "offline"
 
                 # Left-edge bar spanning action row
                 draw.rectangle([6, y, 9, y + LINE], fill=_dim(a_color, 0.6))

@@ -30,6 +30,67 @@ def _set_ctx(ctx):
     server._ctx = ctx  # bridge: server.py still reads _ctx directly in ~30 places
 
 
+def governance_verdict_health(last_decision, shm_governance=None) -> dict:
+    """Governance health probe: which source the effective verdict came from.
+
+    It used to pass whenever the SHM envelope held any governance dict, so
+    governance read ``ok`` while Lumen ran on its own offline local reading.
+    The effective decision is ``ServerContext.last_governance_decision`` (SHM
+    when fresh, else the server fallback's result); SHM is consulted only
+    when there is none yet.
+
+    - ``source`` starting with ``unitares`` (``unitares`` from the Python
+      bridge, ``unitares_ex`` from the Elixir broker): ok, ``verdict_source:
+      "unitares"``. A real UNITARES pause is still ok here (the server is
+      reachable); ``action`` says ``pause``.
+    - ``source: "local"`` / ``offline: True``: not ok, ``state:
+      "local_fallback"``: UNITARES is unreachable and the verdict is Lumen's
+      own local reading.
+    - nothing, or an unrecognised source: not ok, ``state: "unknown"`` (fail
+      toward unknown, never toward healthy).
+    """
+    decision = last_decision if isinstance(last_decision, dict) else None
+    if decision is None and isinstance(shm_governance, dict):
+        decision = shm_governance
+    if decision is None:
+        return {"ok": False, "state": "unknown", "verdict_source": None,
+                "detail": "no governance decision yet"}
+
+    source = decision.get("source")
+    source_str = source if isinstance(source, str) else ""
+    action = decision.get("action")
+    if source_str.startswith("unitares") and decision.get("offline") is not True:
+        return {
+            "ok": True,
+            "state": "unitares",
+            "verdict_source": "unitares",
+            "source": source_str,
+            "action": action,
+            "offline": False,
+        }
+    if source_str == "local" or decision.get("offline") is True:
+        details = {
+            "ok": False,
+            "state": "local_fallback",
+            "verdict_source": "local_fallback",
+            "source": source_str or None,
+            "action": action,
+            "margin": decision.get("margin"),
+            "offline": True,
+        }
+        if isinstance(decision.get("local_reading"), dict):
+            details["local_reading"] = decision["local_reading"]
+        return details
+    return {
+        "ok": False,
+        "state": "unknown",
+        "verdict_source": None,
+        "source": source_str or None,
+        "action": action,
+        "detail": "governance decision carries no recognised source",
+    }
+
+
 def _register_health_probes():
     """Register subsystem health probes. Shared by the normal wake() path and
     the degraded (store-failed) path — health visibility matters MOST when the
@@ -106,8 +167,13 @@ def _register_health_probes():
     _health.register("growth", probe=lambda: _get_ctx() and _get_ctx().growth is not None, stale_threshold=90.0)
 
     def _gov_probe():
+        ctx = _get_ctx()
         shm = _get_last_shm_data()
-        return bool(shm and "governance" in shm and isinstance(shm.get("governance"), dict))
+        shm_gov = shm.get("governance") if isinstance(shm, dict) else None
+        return governance_verdict_health(
+            getattr(ctx, "last_governance_decision", None) if ctx else None,
+            shm_gov,
+        )
 
     _health.register("governance", probe=_gov_probe, stale_threshold=SHM_GOVERNANCE_STALE_SECONDS)
     _health.register("drawing", probe=lambda: _get_ctx() and _get_ctx().screen_renderer is not None and hasattr(_get_ctx().screen_renderer, '_canvas'), debounce_seconds=6.0)
