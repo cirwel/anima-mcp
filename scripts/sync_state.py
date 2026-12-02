@@ -141,22 +141,27 @@ def _run_transfer(
     accepted_codes: tuple[int, ...] = (0,),
     delays: Sequence[float] | None = None,
     sleep: Callable[[float], None] | None = None,
+    before_attempt: Callable[[], None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run an idempotent copy, retrying when the link drops mid-transfer.
 
     The Mac reaches the Pi over a tailnet whose path can change during a
     multi-minute copy (observed 2026-12-02: the scp of the ~300 MB snapshot was
     cut 49s in while Tailscale moved the Mac from an IPv6 to an IPv4 endpoint,
-    and the deploy aborted on that one transient). Every transfer here rewrites
-    its destination whole, and the caller verifies the result afterwards, so a
-    retry can only produce the same verified artifact or fail again. When the
-    attempts run out the last error is raised unchanged and the deploy still
-    fails closed.
+    and the deploy aborted on that one transient). Each attempt must start from
+    an empty destination: scp rewrites its file whole, and a directory copy
+    passes ``before_attempt`` to clear what an interrupted attempt left (rsync
+    without --delete would otherwise keep a file the Pi has since removed). The
+    caller verifies the result afterwards, so a retry can only produce the same
+    verified artifact or fail again. When the attempts run out the last error is
+    raised unchanged and the deploy still fails closed.
     """
     delays = TRANSFER_RETRY_DELAYS if delays is None else delays
     sleep = time.sleep if sleep is None else sleep
     attempts = len(delays) + 1
     for attempt in range(1, attempts + 1):
+        if before_attempt is not None:
+            before_attempt()
         try:
             return _run(command, timeout=timeout, accepted_codes=accepted_codes)
         except SyncError as exc:
@@ -234,7 +239,12 @@ def _prune_snapshot_generations(root: Path, keep: int, *, preserve: Path) -> Non
 
 
 def _mirror_learned_state(args: argparse.Namespace, destination: Path) -> None:
-    destination.mkdir(parents=True, exist_ok=True)
+    def fresh_destination() -> None:
+        # A retried mirror must not keep files from an interrupted attempt: a
+        # learning-inbox event the broker consumed in between would otherwise
+        # survive into the snapshot and be applied twice on restore.
+        shutil.rmtree(destination, ignore_errors=True)
+        destination.mkdir(parents=True)
     ssh_transport = shlex.join(_ssh_args(args))
     command = [
         "rsync",
@@ -256,7 +266,12 @@ def _mirror_learned_state(args: argparse.Namespace, destination: Path) -> None:
     # Exit 24 is expected when the broker consumes a queued one-file event
     # between rsync's scan and copy. The event has then crossed into its owned
     # snapshot; all other transfer failures remain fatal.
-    _run_transfer(command, timeout=240, accepted_codes=(0, 24))
+    _run_transfer(
+        command,
+        timeout=240,
+        accepted_codes=(0, 24),
+        before_attempt=fresh_destination,
+    )
 
 
 def _verify_learned_state(path: Path) -> None:

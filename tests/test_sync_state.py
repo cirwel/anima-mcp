@@ -226,3 +226,25 @@ def test_pruning_never_deletes_newly_published_snapshot_if_clock_moved(tmp_path)
     assert snapshots[0].exists()
     assert not snapshots[1].exists()
     assert snapshots[2].exists()
+
+
+def test_retried_mirror_starts_from_an_empty_directory(tmp_path, monkeypatch):
+    """A file copied by a cut attempt and gone from the Pi must not survive the retry."""
+    destination = tmp_path / "anima_data"
+    seen_before_attempt: list[list[str]] = []
+
+    def flaky_rsync(command, **_kwargs):
+        assert command[0] == "rsync"
+        seen_before_attempt.append(sorted(p.name for p in destination.iterdir()))
+        if len(seen_before_attempt) == 1:
+            (destination / "consumed-event.json").write_text("{}")
+            raise sync_state.SyncError("rsync failed (12): connection unexpectedly closed")
+        (destination / "preferences.json").write_text("{}")
+
+    monkeypatch.setattr(sync_state, "_run", flaky_rsync)
+    monkeypatch.setattr(sync_state.time, "sleep", lambda _s: None)
+
+    sync_state._mirror_learned_state(_args(tmp_path), destination)
+
+    assert seen_before_attempt == [[], []]
+    assert sorted(p.name for p in destination.iterdir()) == ["preferences.json"]
