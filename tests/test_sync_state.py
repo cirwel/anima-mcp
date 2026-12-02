@@ -119,18 +119,89 @@ def test_failed_pull_keeps_previous_latest_and_removes_staging(tmp_path, monkeyp
     (backup_root / "latest").symlink_to(previous.name, target_is_directory=True)
     args = _args(backup_root)
 
+    attempts: list[str] = []
+    sleeps: list[float] = []
+
+    def always_fails(command, **_kwargs):
+        attempts.append(command[0])
+        raise sync_state.SyncError("transfer failed")
+
     monkeypatch.setattr(sync_state, "_remote", lambda *_a, **_k: None)
-    monkeypatch.setattr(
-        sync_state,
-        "_run",
-        lambda *_a, **_k: (_ for _ in ()).throw(sync_state.SyncError("transfer failed")),
-    )
+    monkeypatch.setattr(sync_state, "_run", always_fails)
+    monkeypatch.setattr(sync_state.time, "sleep", sleeps.append)
 
     with pytest.raises(sync_state.SyncError, match="transfer failed"):
         sync_state.sync_pull(args)
 
+    # Bounded: one try plus one per configured delay, then fail closed.
+    assert attempts == ["scp"] * (len(sync_state.TRANSFER_RETRY_DELAYS) + 1)
+    assert sleeps == list(sync_state.TRANSFER_RETRY_DELAYS)
     assert os.readlink(backup_root / "latest") == previous.name
     assert not list(backup_root.glob(".staging-*"))
+
+
+def test_pull_survives_a_transfer_cut_mid_copy(tmp_path, monkeypatch, capsys):
+    """2026-12-02: a tailnet path change cut the DB scp 49s in and aborted a deploy."""
+    backup_root = tmp_path / "predeploy"
+    args = _args(backup_root)
+    scp_calls: list[str] = []
+
+    def fake_remote(_args, command, **_kwargs):
+        return SimpleNamespace(stdout="oauth=0" if command.startswith("python3 -c ") else "")
+
+    def flaky_scp(command, **_kwargs):
+        assert command[0] == "scp"
+        scp_calls.append(command[-1])
+        destination = Path(command[-1])
+        if len(scp_calls) == 1:
+            destination.write_bytes(b"SQLite format 3\x00 truncated")
+            raise sync_state.SyncError("scp failed (255): Connection closed")
+        destination.unlink(missing_ok=True)
+        _valid_db(destination)
+
+    def fake_mirror(_args, destination):
+        destination.mkdir(parents=True)
+        for name in (
+            "anima_config.json",
+            "preferences.json",
+            "self_model.json",
+            "patterns.json",
+            "metacognition_baselines.json",
+        ):
+            (destination / name).write_text("{}")
+
+    monkeypatch.setattr(sync_state, "_remote", fake_remote)
+    monkeypatch.setattr(sync_state, "_run", flaky_scp)
+    monkeypatch.setattr(sync_state, "_mirror_learned_state", fake_mirror)
+    monkeypatch.setattr(sync_state.time, "sleep", lambda _s: None)
+
+    snapshot = sync_state.sync_pull(args)
+
+    assert len(scp_calls) == 2
+    assert sync_state._verify_sqlite(snapshot / "anima.db") is None
+    assert (backup_root / "latest").resolve() == snapshot.resolve()
+    assert "scp interrupted (attempt 1/3)" in capsys.readouterr().err
+
+
+def test_transfer_retry_keeps_accepted_codes():
+    """rsync exit 24 (a vanished inbox event) stays a success, not a retry."""
+    calls: list[int] = []
+
+    def fake_run(command, *, timeout, accepted_codes):
+        calls.append(timeout)
+        assert accepted_codes == (0, 24)
+        return SimpleNamespace(returncode=24)
+
+    original = sync_state._run
+    sync_state._run = fake_run
+    try:
+        result = sync_state._run_transfer(
+            ["rsync"], timeout=240, accepted_codes=(0, 24), sleep=lambda _s: None
+        )
+    finally:
+        sync_state._run = original
+    assert result.returncode == 24
+    assert calls == [240]
 
 
 def test_pruning_never_deletes_newly_published_snapshot_if_clock_moved(tmp_path):

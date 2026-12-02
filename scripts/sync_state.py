@@ -26,10 +26,11 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 
 
 DEFAULT_REMOTE_HOST = os.environ.get("PI_HOST", "lumen.local")
@@ -50,6 +51,8 @@ try:
 except ValueError:
     DEFAULT_SNAPSHOTS_TO_KEEP = 10
 LEGACY_LOCAL_DB = Path.home() / ".anima" / "anima.db"
+# Waits between attempts of one transfer: three attempts in all.
+TRANSFER_RETRY_DELAYS: tuple[float, ...] = (5.0, 15.0)
 
 
 class SyncError(RuntimeError):
@@ -129,6 +132,44 @@ def _run(
         detail = (result.stderr or result.stdout or "no diagnostic output").strip()
         raise SyncError(f"{command[0]} failed ({result.returncode}): {detail}")
     return result
+
+
+def _run_transfer(
+    command: Sequence[str],
+    *,
+    timeout: int,
+    accepted_codes: tuple[int, ...] = (0,),
+    delays: Sequence[float] | None = None,
+    sleep: Callable[[float], None] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run an idempotent copy, retrying when the link drops mid-transfer.
+
+    The Mac reaches the Pi over a tailnet whose path can change during a
+    multi-minute copy (observed 2026-12-02: the scp of the ~300 MB snapshot was
+    cut 49s in while Tailscale moved the Mac from an IPv6 to an IPv4 endpoint,
+    and the deploy aborted on that one transient). Every transfer here rewrites
+    its destination whole, and the caller verifies the result afterwards, so a
+    retry can only produce the same verified artifact or fail again. When the
+    attempts run out the last error is raised unchanged and the deploy still
+    fails closed.
+    """
+    delays = TRANSFER_RETRY_DELAYS if delays is None else delays
+    sleep = time.sleep if sleep is None else sleep
+    attempts = len(delays) + 1
+    for attempt in range(1, attempts + 1):
+        try:
+            return _run(command, timeout=timeout, accepted_codes=accepted_codes)
+        except SyncError as exc:
+            if attempt == attempts:
+                raise
+            delay = delays[attempt - 1]
+            print(
+                f"  {command[0]} interrupted (attempt {attempt}/{attempts}): {exc}; "
+                f"retrying in {delay:g}s",
+                file=sys.stderr,
+            )
+            sleep(delay)
+    raise AssertionError("unreachable")
 
 
 def _remote(
@@ -215,7 +256,7 @@ def _mirror_learned_state(args: argparse.Namespace, destination: Path) -> None:
     # Exit 24 is expected when the broker consumes a queued one-file event
     # between rsync's scan and copy. The event has then crossed into its owned
     # snapshot; all other transfer failures remain fatal.
-    _run(command, timeout=240, accepted_codes=(0, 24))
+    _run_transfer(command, timeout=240, accepted_codes=(0, 24))
 
 
 def _verify_learned_state(path: Path) -> None:
@@ -277,7 +318,7 @@ def sync_pull(args: argparse.Namespace) -> Path:
         oauth_present = "oauth=1" in getattr(backup_result, "stdout", "")
 
         local_db = staging / "anima.db"
-        _run(
+        _run_transfer(
             [
                 *_scp_args(args),
                 f"{_target(args)}:{remote_tmp}",
@@ -289,7 +330,7 @@ def sync_pull(args: argparse.Namespace) -> Path:
         oauth_snapshot: str | None = None
         if oauth_present:
             local_oauth = staging / "oauth.db"
-            _run(
+            _run_transfer(
                 [
                     *_scp_args(args),
                     f"{_target(args)}:{remote_oauth_tmp}",
