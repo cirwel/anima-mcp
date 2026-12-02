@@ -59,6 +59,17 @@ class SyncError(RuntimeError):
     """A snapshot operation failed without publishing partial state."""
 
 
+class SyncNotRetryable(SyncError):
+    """The command never ran, or ran into its timeout: retrying cannot help.
+
+    A dropped link ends the transfer with a non-zero exit within the ssh
+    keepalive window (60s). Reaching the timeout instead means the link stayed
+    up and was slow, and a retry would start the copy again from byte 0. The
+    timeout also kills only the direct child, so a retry could overlap with a
+    process the timed-out attempt left behind.
+    """
+
+
 def _identity_file(value: str | None) -> Path | None:
     if value:
         return Path(value).expanduser()
@@ -127,7 +138,7 @@ def _run(
             timeout=timeout,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise SyncError(f"command failed to run: {command[0]}: {exc}") from exc
+        raise SyncNotRetryable(f"command failed to run: {command[0]}: {exc}") from exc
     if result.returncode not in accepted_codes:
         detail = (result.stderr or result.stdout or "no diagnostic output").strip()
         raise SyncError(f"{command[0]} failed ({result.returncode}): {detail}")
@@ -145,6 +156,9 @@ def _run_transfer(
     before_attempt: Callable[[], None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run an idempotent copy, retrying when the link drops mid-transfer.
+
+    Only a non-zero exit is retried. A timeout or a command that could not be
+    started raises ``SyncNotRetryable`` at once (see that class).
 
     The Mac reaches the Pi over a tailnet whose path can change during a
     multi-minute copy (observed 2026-12-02: the scp of the ~300 MB snapshot was
@@ -165,6 +179,8 @@ def _run_transfer(
             before_attempt()
         try:
             return _run(command, timeout=timeout, accepted_codes=accepted_codes)
+        except SyncNotRetryable:
+            raise
         except SyncError:
             if attempt == attempts:
                 raise
@@ -247,7 +263,11 @@ def _mirror_learned_state(args: argparse.Namespace, destination: Path) -> None:
         # A retried mirror must not keep files from an interrupted attempt: a
         # learning-inbox event the broker consumed in between would otherwise
         # survive into the snapshot and be applied twice on restore.
-        shutil.rmtree(destination, ignore_errors=True)
+        # Not ignore_errors: anything an attempt left that cannot be removed
+        # must stop the pull with its own error, not resurface as a confusing
+        # FileExistsError from mkdir.
+        if destination.exists():
+            shutil.rmtree(destination)
         destination.mkdir(parents=True)
     ssh_transport = shlex.join(_ssh_args(args))
     command = [
@@ -346,6 +366,7 @@ def sync_pull(args: argparse.Namespace) -> Path:
             ],
             label="database copy",
             timeout=240,
+            before_attempt=lambda: local_db.unlink(missing_ok=True),
         )
         _verify_sqlite(local_db)
         oauth_snapshot: str | None = None
@@ -359,6 +380,7 @@ def sync_pull(args: argparse.Namespace) -> Path:
                 ],
                 label="oauth database copy",
                 timeout=120,
+                before_attempt=lambda: local_oauth.unlink(missing_ok=True),
             )
             _verify_sqlite(local_oauth)
             local_oauth.chmod(0o600)

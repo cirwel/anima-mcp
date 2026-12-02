@@ -147,16 +147,18 @@ def test_pull_survives_a_transfer_cut_mid_copy(tmp_path, monkeypatch, capsys):
     scp_calls: list[str] = []
 
     def fake_remote(_args, command, **_kwargs):
-        return SimpleNamespace(stdout="oauth=0" if command.startswith("python3 -c ") else "")
+        return SimpleNamespace(stdout="oauth=1" if command.startswith("python3 -c ") else "")
 
     def flaky_scp(command, **_kwargs):
         assert command[0] == "scp"
-        scp_calls.append(command[-1])
         destination = Path(command[-1])
-        if len(scp_calls) == 1:
+        first_try = destination.name not in {Path(c).name for c in scp_calls}
+        scp_calls.append(command[-1])
+        # Every attempt starts with no file left by an earlier one.
+        assert not destination.exists()
+        if first_try:
             destination.write_bytes(b"SQLite format 3\x00 truncated")
             raise sync_state.SyncError("scp failed (255): Connection closed")
-        destination.unlink(missing_ok=True)
         _valid_db(destination)
 
     def fake_mirror(_args, destination):
@@ -177,35 +179,78 @@ def test_pull_survives_a_transfer_cut_mid_copy(tmp_path, monkeypatch, capsys):
 
     snapshot = sync_state.sync_pull(args)
 
-    assert len(scp_calls) == 2
+    assert [Path(c).name for c in scp_calls] == ["anima.db", "anima.db", "oauth.db", "oauth.db"]
     assert sync_state._verify_sqlite(snapshot / "anima.db") is None
+    assert sync_state._verify_sqlite(snapshot / "oauth.db") is None
     assert (backup_root / "latest").resolve() == snapshot.resolve()
-    assert "database copy interrupted (attempt 1/3)" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "database copy interrupted (attempt 1/3)" in err
+    assert "oauth database copy interrupted (attempt 1/3)" in err
 
 
-def test_transfer_retry_keeps_accepted_codes():
-    """rsync exit 24 (a vanished inbox event) stays a success, not a retry."""
-    calls: list[int] = []
+def _completed(returncode: int, stderr: str = "") -> SimpleNamespace:
+    return SimpleNamespace(returncode=returncode, stdout="", stderr=stderr)
 
-    def fake_run(command, *, timeout, accepted_codes):
-        calls.append(timeout)
-        assert accepted_codes == (0, 24)
-        return SimpleNamespace(returncode=24)
 
-    original = sync_state._run
-    sync_state._run = fake_run
-    try:
-        result = sync_state._run_transfer(
-            ["rsync"],
-            label="learned-state mirror",
-            timeout=240,
-            accepted_codes=(0, 24),
-            sleep=lambda _s: None,
-        )
-    finally:
-        sync_state._run = original
-    assert result.returncode == 24
-    assert calls == [240]
+def test_mirror_accepts_rsync_exit_24_without_retrying(tmp_path, monkeypatch):
+    """Exit 24 (an inbox event the broker consumed mid-scan) is success, through the real _run."""
+    calls: list[str] = []
+
+    def fake_subprocess_run(command, **_kwargs):
+        calls.append(command[0])
+        return _completed(24)
+
+    monkeypatch.setattr(sync_state.subprocess, "run", fake_subprocess_run)
+    monkeypatch.setattr(
+        sync_state.time, "sleep", lambda _s: pytest.fail("exit 24 must not be retried")
+    )
+
+    sync_state._mirror_learned_state(_args(tmp_path), tmp_path / "anima_data")
+
+    assert calls == ["rsync"]
+
+
+def test_nonzero_exit_is_retried_through_the_real_run(tmp_path, monkeypatch):
+    codes = iter([255, 0])
+    calls: list[str] = []
+
+    def fake_subprocess_run(command, **_kwargs):
+        calls.append(command[0])
+        return _completed(next(codes), "Connection closed by remote host")
+
+    monkeypatch.setattr(sync_state.subprocess, "run", fake_subprocess_run)
+    monkeypatch.setattr(sync_state.time, "sleep", lambda _s: None)
+
+    result = sync_state._run_transfer(["scp"], label="database copy", timeout=240)
+
+    assert result.returncode == 0
+    assert calls == ["scp", "scp"]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        sync_state.subprocess.TimeoutExpired(cmd="scp", timeout=240),
+        FileNotFoundError("scp"),
+    ],
+    ids=["timeout", "not-startable"],
+)
+def test_timeout_and_launch_failure_are_not_retried(monkeypatch, failure):
+    """A slow link that reaches the timeout would only restart the copy from byte 0."""
+    calls: list[str] = []
+
+    def fake_subprocess_run(command, **_kwargs):
+        calls.append(command[0])
+        raise failure
+
+    monkeypatch.setattr(sync_state.subprocess, "run", fake_subprocess_run)
+    monkeypatch.setattr(
+        sync_state.time, "sleep", lambda _s: pytest.fail("must not wait to retry")
+    )
+
+    with pytest.raises(sync_state.SyncNotRetryable):
+        sync_state._run_transfer(["scp"], label="database copy", timeout=240)
+    assert calls == ["scp"]
 
 
 def test_pruning_never_deletes_newly_published_snapshot_if_clock_moved(tmp_path):
