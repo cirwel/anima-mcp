@@ -137,6 +137,7 @@ def _run(
 def _run_transfer(
     command: Sequence[str],
     *,
+    label: str,
     timeout: int,
     accepted_codes: tuple[int, ...] = (0,),
     delays: Sequence[float] | None = None,
@@ -164,12 +165,15 @@ def _run_transfer(
             before_attempt()
         try:
             return _run(command, timeout=timeout, accepted_codes=accepted_codes)
-        except SyncError as exc:
+        except SyncError:
             if attempt == attempts:
                 raise
             delay = delays[attempt - 1]
+            # Only a fixed caller label: the command carries paths and the
+            # error carries the remote's stderr. The last attempt's error is
+            # still raised with its full detail.
             print(
-                f"  {command[0]} interrupted (attempt {attempt}/{attempts}): {exc}; "
+                f"  {label} interrupted (attempt {attempt}/{attempts}); "
                 f"retrying in {delay:g}s",
                 file=sys.stderr,
             )
@@ -268,6 +272,7 @@ def _mirror_learned_state(args: argparse.Namespace, destination: Path) -> None:
     # snapshot; all other transfer failures remain fatal.
     _run_transfer(
         command,
+        label="learned-state mirror",
         timeout=240,
         accepted_codes=(0, 24),
         before_attempt=fresh_destination,
@@ -339,6 +344,7 @@ def sync_pull(args: argparse.Namespace) -> Path:
                 f"{_target(args)}:{remote_tmp}",
                 str(local_db),
             ],
+            label="database copy",
             timeout=240,
         )
         _verify_sqlite(local_db)
@@ -351,6 +357,7 @@ def sync_pull(args: argparse.Namespace) -> Path:
                     f"{_target(args)}:{remote_oauth_tmp}",
                     str(local_oauth),
                 ],
+                label="oauth database copy",
                 timeout=120,
             )
             _verify_sqlite(local_oauth)

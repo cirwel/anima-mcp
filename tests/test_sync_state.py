@@ -180,7 +180,7 @@ def test_pull_survives_a_transfer_cut_mid_copy(tmp_path, monkeypatch, capsys):
     assert len(scp_calls) == 2
     assert sync_state._verify_sqlite(snapshot / "anima.db") is None
     assert (backup_root / "latest").resolve() == snapshot.resolve()
-    assert "scp interrupted (attempt 1/3)" in capsys.readouterr().err
+    assert "database copy interrupted (attempt 1/3)" in capsys.readouterr().err
 
 
 def test_transfer_retry_keeps_accepted_codes():
@@ -196,7 +196,11 @@ def test_transfer_retry_keeps_accepted_codes():
     sync_state._run = fake_run
     try:
         result = sync_state._run_transfer(
-            ["rsync"], timeout=240, accepted_codes=(0, 24), sleep=lambda _s: None
+            ["rsync"],
+            label="learned-state mirror",
+            timeout=240,
+            accepted_codes=(0, 24),
+            sleep=lambda _s: None,
         )
     finally:
         sync_state._run = original
