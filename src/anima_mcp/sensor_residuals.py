@@ -1,14 +1,19 @@
-"""Shadow-only per-sensor self-relative residual tracker (#79, #175 item 2).
+"""Self-relative per-sensor residual tracker (#79, #175 item 2).
 
-Observes Lumen's own raw/derived sensor channels alongside the existing
-fixed-cut ``sense_self()`` pipeline without changing a single behavior, cut,
-projection, or governance check-in. The recorded baselines, occupancy counts,
-``|z|`` histograms, and online correlations provide the empirical evidence
-needed before considering any future cutover from absolute sensor ranges.
+Observes Lumen's own raw/derived sensor channels over a 24h warm-up and 7-day
+rolling baseline. Defaults to Stage-1 shadow observation
+(``ANIMA_SENSOR_RESIDUALS_MODE=shadow``, ``authority = "shadow_observation_only"``,
+``moves_no_gate = True``) until an operator explicitly enables ``auto`` (or
+``stage2``) after reviewing the 7-day soak, backtest, and parity checklist.
+In ``auto`` mode, promotes and latches Stage-2 residual sensing
+(``authority = "broker_self_relative_residuals"``, ``moves_no_gate = False``)
+once the 7-day warm-coverage, non-degenerate-variance, and correlation-sign
+gates clear.
 
 Design invariants (CLAUDE.md):
-  * Shadow observation only: zero coupling into ``anima.py``,
-    ``eisv_mapper.py``, or UNITARES governance check-ins.
+  * Writer isolation: ``anima.py``, ``eisv_mapper.py``, and ``unitares_bridge.py``
+    never import this module; the broker passes plain snapshot mappings into
+    ``sense_self()`` only when ``stage2_active`` is ``True``.
   * Fail toward unknown: ``None`` / non-finite readings, warm-up ticks before
     ``min_samples``, and stuck physical I2C readings yield ``z = None`` and an
     explicit non-warm status rather than masquerading as healthy.
@@ -21,6 +26,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sys
 import time
 from dataclasses import dataclass, field
@@ -34,6 +40,41 @@ SCHEMA_VERSION = 1
 COMPARISON_VERSION = 1
 AUTHORITY = "shadow_observation_only"
 MOVES_NO_GATE = True
+STAGE2_AUTHORITY = "broker_self_relative_residuals"
+STAGE2_MOVES_NO_GATE = False
+STAGE2_MIN_NON_DEGENERATE_VARIANCE = 1e-6
+
+
+def sensor_residuals_mode() -> str:
+    """Resolve runtime residual mode from ANIMA_SENSOR_RESIDUALS_MODE.
+
+    Supported modes:
+      * ``"shadow"`` (default): Stage-1 shadow observation only
+        (``moves_no_gate = True``). Safe default across deploys and restores
+        when ``anima.env`` is absent or has not opted into Stage 2.
+      * ``"auto"``: shadow-only until the 7-day warm-coverage,
+        non-degenerate-variance, and legacy-correlation-sign gates clear;
+        then latches Stage-2 residual sensing on.
+      * ``"stage2"``: force Stage-2 residual sensing active immediately.
+    """
+    raw = os.environ.get("ANIMA_SENSOR_RESIDUALS_MODE", "shadow").strip().lower()
+    if raw in ("auto", "shadow", "stage2"):
+        return raw
+    return "shadow"
+
+
+def _max_simultaneous_k_of_n(counts: Iterable[int], k: int) -> int:
+    """Exact tight upper bound on ticks where >=k channels were simultaneously warm.
+
+    Equals the largest integer M >= 0 such that sum_i min(c_i, M) >= k * M,
+    given in closed form for descending vals by min_{0 <= m < k} sum(vals[m:]) // (k - m).
+    """
+    if k <= 0:
+        return 0
+    vals = sorted((max(0, int(c)) for c in counts), reverse=True)
+    if len(vals) < k:
+        return 0
+    return min(sum(vals[m:]) // (k - m) for m in range(k))
 
 DEFAULT_PERSISTENCE_PATH = Path.home() / ".anima" / "sensor_residuals.json"
 DEFAULT_MIN_SAMPLES = 43200      # ~24h diurnal cycle at 2s broker ticks
@@ -53,6 +94,12 @@ STABILITY_CHANNELS = (
     "pressure_hpa",
     "memory_percent",
     "eeg_delta_power",
+    "eeg_theta_power",
+)
+STAGE2_STABILITY_CHANNELS = (
+    "humidity_pct",
+    "pressure_hpa",
+    "memory_percent",
     "eeg_theta_power",
 )
 STABILITY_OVERLAP_NOTE = (
@@ -656,6 +703,8 @@ class SensorResidualTracker:
             key: OnlineCorrelation() for key in CORRELATION_KEYS
         }
         self.observed_ticks: int = 0
+        self._stage2_latched: bool = False
+        self._comparison_recorded_for_tick: bool = False
         self._last_results: Dict[str, Dict[str, Any]] = {}
         self._last_observed_at: Optional[float] = None
         self._last_composites: Dict[str, Any] = self._build_composites({}, now=time.time())
@@ -682,6 +731,41 @@ class SensorResidualTracker:
             )
         self.correlations = {key: OnlineCorrelation() for key in CORRELATION_KEYS}
         self.observed_ticks = 0
+        self._stage2_latched = False
+        self._comparison_recorded_for_tick = False
+
+    def _gates_earned(self) -> bool:
+        """Whether the 7-day warm-coverage, variance, and correlation gates pass."""
+        return _compute_stage2_gates_earned(
+            observed_ticks=self.observed_ticks,
+            min_samples=self.min_samples,
+            window_samples=self.window_samples,
+            bands=self.bands,
+            correlations=self.correlations,
+        )
+
+    def _maybe_latch_stage2(self) -> None:
+        if sensor_residuals_mode() != "auto":
+            return
+        if not self._stage2_latched and self._gates_earned():
+            self._stage2_latched = True
+            print(
+                f"[SensorResiduals] Stage-2 self-relative residuals earned and latched "
+                f"(observed_ticks={self.observed_ticks:,}, window_samples={self.window_samples:,})",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    @property
+    def stage2_active(self) -> bool:
+        """Whether broker sensing should consume self-relative residuals this tick."""
+        mode = sensor_residuals_mode()
+        if mode == "shadow":
+            return False
+        if mode == "stage2":
+            return True
+        self._maybe_latch_stage2()
+        return self._stage2_latched
 
     def _load(self) -> None:
         if not self.persistence_path.exists():
@@ -723,11 +807,14 @@ class SensorResidualTracker:
                 )
 
         if restore_comparison:
-            try:
-                ticks = int(data.get("observed_ticks", 0))
-                self.observed_ticks = max(0, ticks)
-            except (TypeError, ValueError):
+            raw_ticks = data.get("observed_ticks", 0)
+            if isinstance(raw_ticks, bool):
                 self.observed_ticks = 0
+            else:
+                try:
+                    self.observed_ticks = max(0, int(raw_ticks))
+                except (TypeError, ValueError):
+                    self.observed_ticks = 0
             corr_data = data.get("correlations")
             if isinstance(corr_data, Mapping):
                 for key in CORRELATION_KEYS:
@@ -739,6 +826,9 @@ class SensorResidualTracker:
                 (b.observed_ticks for b in self.bands.values()), default=0
             )
             self.correlations = {key: OnlineCorrelation() for key in CORRELATION_KEYS}
+        self._stage2_latched = bool(
+            restore_comparison and data.get("stage2_latched") is True
+        ) or (sensor_residuals_mode() == "auto" and self._gates_earned())
 
     def observe(
         self,
@@ -750,7 +840,7 @@ class SensorResidualTracker:
         current_clarity: Any = None,
         now: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """Observe one broker tick in shadow-only mode and return compact SHM snapshot."""
+        """Observe one broker tick, score pre-update residuals, and return SHM snapshot."""
         ts = time.time() if now is None else float(now)
         self.observed_ticks += 1
         results: Dict[str, Dict[str, Any]] = {}
@@ -805,7 +895,39 @@ class SensorResidualTracker:
 
         composites = self._build_composites(results, now=ts)
 
-        # 4. Update comparison Pearson correlations while composites are warm
+        self._last_results = results
+        self._last_observed_at = ts
+        self._last_composites = composites
+        self._comparison_recorded_for_tick = False
+
+        # 4. Update comparison Pearson correlations when legacy values are supplied inline
+        if (
+            current_warmth is not None
+            or current_stability is not None
+            or current_clarity is not None
+        ):
+            self.record_legacy_comparison(
+                current_warmth=current_warmth,
+                current_stability=current_stability,
+                current_clarity=current_clarity,
+            )
+
+        self._maybe_latch_stage2()
+        return self.shm_snapshot(now=ts)
+
+    def record_legacy_comparison(
+        self,
+        *,
+        current_warmth: Any = None,
+        current_stability: Any = None,
+        current_clarity: Any = None,
+    ) -> None:
+        """Record paired residual-vs-legacy correlation sample at most once per observed tick."""
+        if self._comparison_recorded_for_tick or not self._last_results:
+            return
+        self._comparison_recorded_for_tick = True
+        composites = self._last_composites
+
         warmth_comp = composites["warmth"]
         if warmth_comp["status"] == "warm":
             self.correlations["warmth_signed_z_vs_current_warmth"].update(
@@ -823,11 +945,7 @@ class SensorResidualTracker:
             self.correlations["clarity_light_z_vs_current_clarity"].update(
                 light_comp["z"], current_clarity
             )
-
-        self._last_results = results
-        self._last_observed_at = ts
-        self._last_composites = composites
-        return self.shm_snapshot(now=ts)
+        self._maybe_latch_stage2()
 
     def _build_composites(
         self,
@@ -945,7 +1063,12 @@ class SensorResidualTracker:
             "clarity_light": clarity_light_comp,
         }
 
-    def shm_snapshot(self, now: Optional[float] = None) -> Dict[str, Any]:
+    def shm_snapshot(
+        self,
+        now: Optional[float] = None,
+        *,
+        active_override: Optional[bool] = None,
+    ) -> Dict[str, Any]:
         """Return compact JSON-serializable snapshot for SHM publication."""
         ts = time.time() if now is None else float(now)
         channels: Dict[str, Any] = {}
@@ -981,10 +1104,15 @@ class SensorResidualTracker:
             else self._build_composites({}, now=ts)
         )
         obs_ts = self._last_observed_at if self._last_observed_at is not None else ts
+        mode = sensor_residuals_mode()
+        active = self.stage2_active if active_override is None else bool(active_override)
         return {
             "schema_version": SCHEMA_VERSION,
-            "authority": AUTHORITY,
-            "moves_no_gate": MOVES_NO_GATE,
+            "mode": mode,
+            "stage2_latched": self._stage2_latched,
+            "stage2_active": active,
+            "authority": STAGE2_AUTHORITY if active else AUTHORITY,
+            "moves_no_gate": STAGE2_MOVES_NO_GATE if active else MOVES_NO_GATE,
             "observed_at": datetime.fromtimestamp(obs_ts).isoformat(),
             "observed_ticks": self.observed_ticks,
             "channels": channels,
@@ -1007,11 +1135,16 @@ class SensorResidualTracker:
     def save(self, now: Optional[float] = None) -> bool:
         """Persist baselines and comparison accumulators atomically."""
         ts = time.time() if now is None else float(now)
+        mode = sensor_residuals_mode()
+        active = self.stage2_active
         payload = {
             "schema_version": SCHEMA_VERSION,
             "comparison_version": COMPARISON_VERSION,
-            "authority": AUTHORITY,
-            "moves_no_gate": MOVES_NO_GATE,
+            "mode": mode,
+            "stage2_latched": self._stage2_latched,
+            "stage2_active": active,
+            "authority": STAGE2_AUTHORITY if active else AUTHORITY,
+            "moves_no_gate": STAGE2_MOVES_NO_GATE if active else MOVES_NO_GATE,
             "saved_at": ts,
             "observed_ticks": self.observed_ticks,
             "channels": {
@@ -1038,6 +1171,57 @@ class SensorResidualTracker:
                 flush=True,
             )
             return False
+
+
+def _compute_stage2_gates_earned(
+    *,
+    observed_ticks: int,
+    min_samples: int,
+    window_samples: int,
+    bands: Mapping[str, ResidualBand],
+    correlations: Mapping[str, OnlineCorrelation],
+) -> bool:
+    """Evaluate Stage-2 promotion contract on actual consumer channels + paired correlations."""
+    required_total = min_samples + window_samples
+    if observed_ticks < required_total:
+        return False
+
+    # Stage-2 warmth consumes ambient_temp_c directly; require full warm window + non-degenerate variance
+    amb_band = bands.get("ambient_temp_c")
+    if (
+        amb_band is None
+        or amb_band.status_counts.get("warm", 0) < window_samples
+        or amb_band.var <= STAGE2_MIN_NON_DEGENERATE_VARIANCE
+    ):
+        return False
+
+    # Stage-2 stability consumes the 4 non-delta channels; require >=3-of-4 simultaneous warm window
+    stab_warm_counts = [
+        bands[ch].status_counts.get("warm", 0)
+        for ch in STAGE2_STABILITY_CHANNELS
+        if ch in bands
+    ]
+    if _max_simultaneous_k_of_n(stab_warm_counts, STABILITY_MIN_CONTRIBUTORS) < window_samples:
+        return False
+
+    w_corr = correlations.get("warmth_signed_z_vs_current_warmth")
+    s_corr = correlations.get("stability_mean_abs_z_vs_current_stability")
+    if w_corr is None or s_corr is None:
+        return False
+    if w_corr.n < window_samples or s_corr.n < window_samples:
+        return False
+
+    w_var = w_corr.m2_x / w_corr.n if w_corr.n >= 2 else 0.0
+    s_var = s_corr.m2_x / s_corr.n if s_corr.n >= 2 else 0.0
+    if w_var <= STAGE2_MIN_NON_DEGENERATE_VARIANCE or s_var <= STAGE2_MIN_NON_DEGENERATE_VARIANCE:
+        return False
+
+    w_r = w_corr.pearson_r
+    s_r = s_corr.pearson_r
+    if w_r is None or s_r is None or w_r <= 0.0 or s_r >= 0.0:
+        return False
+
+    return True
 
 
 def _composite_non_warm_status(
@@ -1098,6 +1282,7 @@ def load_persisted_sensor_residuals(
     restore_comparison = data.get("comparison_version") == COMPARISON_VERSION
 
     channels_raw = data.get("channels")
+    bands_map: Dict[str, ResidualBand] = {}
     channels_out: Dict[str, Any] = {}
     for spec in CHANNEL_SPECS:
         ch_raw = channels_raw.get(spec.name) if isinstance(channels_raw, Mapping) else None
@@ -1109,9 +1294,11 @@ def load_persisted_sensor_residuals(
             frozen_run_threshold=frozen_run_threshold,
             restore_comparison=restore_comparison,
         )
+        bands_map[spec.name] = band
         channels_out[spec.name] = band.detail_summary(now=ts)
 
     corr_raw = data.get("correlations")
+    corr_objs: Dict[str, OnlineCorrelation] = {}
     correlations_out: Dict[str, Any] = {}
     for key in CORRELATION_KEYS:
         entry = (
@@ -1119,19 +1306,53 @@ def load_persisted_sensor_residuals(
             if restore_comparison and isinstance(corr_raw, Mapping)
             else None
         )
-        correlations_out[key] = OnlineCorrelation.from_dict(entry).summary()
+        corr_obj = OnlineCorrelation.from_dict(entry)
+        corr_objs[key] = corr_obj
+        correlations_out[key] = corr_obj.summary()
 
-    try:
-        observed_ticks = max(0, int(data.get("observed_ticks", 0)))
-    except (TypeError, ValueError):
-        observed_ticks = 0
+    if restore_comparison:
+        raw_ticks = data.get("observed_ticks", 0)
+        if isinstance(raw_ticks, bool):
+            observed_ticks = 0
+        else:
+            try:
+                observed_ticks = max(0, int(raw_ticks))
+            except (TypeError, ValueError):
+                observed_ticks = 0
+    else:
+        observed_ticks = max(
+            (b.observed_ticks for b in bands_map.values()), default=0
+        )
+
+    latched = bool(restore_comparison and data.get("stage2_latched") is True)
+    # Honor the broker's persisted mode/stage2_active decision when present so
+    # a server running with a different environment never misreports a broker
+    # rollback; fall back to shadow for pre-Stage-2 schema-v1 files.
+    raw_mode = data.get("mode")
+    persisted_mode = (
+        raw_mode
+        if isinstance(raw_mode, str) and raw_mode in ("auto", "shadow", "stage2")
+        else None
+    )
+    if (
+        restore_comparison
+        and data.get("stage2_active") is True
+        and data.get("authority") == STAGE2_AUTHORITY
+        and data.get("moves_no_gate") is False
+    ):
+        active = True
+    else:
+        active = False
 
     return {
         "available": True,
         "schema_version": SCHEMA_VERSION,
         "comparison_version": data.get("comparison_version"),
-        "authority": AUTHORITY,
-        "moves_no_gate": MOVES_NO_GATE,
+        "mode": persisted_mode or "shadow",
+        "stage2_latched": latched,
+        "stage2_active": active,
+        "authority": STAGE2_AUTHORITY if active else AUTHORITY,
+        "moves_no_gate": STAGE2_MOVES_NO_GATE if active else MOVES_NO_GATE,
         "saved_at": saved_at,
         "snapshot_age_s": snapshot_age_s,
         "observed_ticks": observed_ticks,

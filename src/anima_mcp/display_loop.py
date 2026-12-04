@@ -51,6 +51,7 @@ from .accessors import (
     _get_schema_hub,
     _get_voice,
     _prediction_accuracy_from_shm,
+    _sensor_residuals_for_sensing_from_shm,
 )
 
 logger = logging.getLogger("anima.server")
@@ -340,6 +341,9 @@ def run_per_tick_telemetry(_ctx: Any, readings: Any, anima: Any, loop_count: int
                     ((_ctx.last_shm_data if _ctx else None) or {}).get(
                         "light_attribution"
                     )
+                ),
+                sensor_residuals=_sensor_residuals_for_sensing_from_shm(
+                    _ctx.last_shm_data if _ctx else None
                 ),
             )
             raw_anima = {

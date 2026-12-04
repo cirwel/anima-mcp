@@ -555,7 +555,7 @@ def _read_sensor_residuals_from_shm() -> dict:
     """Read compact shadow sensor residuals from broker SHM with freshness check."""
     from datetime import datetime
     from ..accessors import _get_shm_client
-    from ..sensor_residuals import AUTHORITY, MOVES_NO_GATE
+    from ..sensor_residuals import AUTHORITY, MOVES_NO_GATE, STAGE2_AUTHORITY
     from ..server_state import SHM_STALE_THRESHOLD_SECONDS
 
     def _unavailable(reason: str) -> dict:
@@ -593,11 +593,19 @@ def _read_sensor_residuals_from_shm() -> dict:
     if observed_at is not None and not _is_fresh_iso(observed_at):
         return _unavailable("snapshot_stale")
 
+    # Only the exact Stage-2 broker contract is honored; arbitrary or spoofed
+    # authority/moves_no_gate values fall back to shadow_observation_only.
+    is_stage2 = (
+        sr.get("stage2_active") is True
+        and sr.get("authority") == STAGE2_AUTHORITY
+        and sr.get("moves_no_gate") is False
+    )
     return {
         **sr,
         "available": True,
-        "authority": AUTHORITY,
-        "moves_no_gate": MOVES_NO_GATE,
+        "stage2_active": is_stage2,
+        "authority": STAGE2_AUTHORITY if is_stage2 else AUTHORITY,
+        "moves_no_gate": False if is_stage2 else MOVES_NO_GATE,
     }
 
 

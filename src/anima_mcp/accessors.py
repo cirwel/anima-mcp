@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Dict
 
 from .sensors import get_sensors, SensorBackend, SensorReadings
-from .anima import sense_self_with_memory, Anima
+from .anima import _SENSOR_RESIDUALS_UNSET, sense_self_with_memory, Anima
 from .memory import anticipate_state
 from .display import get_display, DisplayRenderer
 from .shared_memory import SharedMemoryClient
@@ -249,6 +249,23 @@ def _prediction_accuracy_from_shm(shm_data: Any) -> float | None:
     if not math.isfinite(error):
         return None
     return 1.0 - max(0.0, min(1.0, error))
+
+
+def _sensor_residuals_for_sensing_from_shm(shm_data: Any) -> Any:
+    """Forward broker Stage-2 residual decision to server-side raw sensing."""
+    if not isinstance(shm_data, dict):
+        return _SENSOR_RESIDUALS_UNSET
+    sr = shm_data.get("sensor_residuals")
+    if (
+        isinstance(sr, dict)
+        and sr.get("stage2_active") is True
+        and sr.get("authority") == "broker_self_relative_residuals"
+        and sr.get("moves_no_gate") is False
+    ):
+        return sr
+    if shm_data.get("sensor_residuals_stage2_active") is True:
+        return None
+    return _SENSOR_RESIDUALS_UNSET
 
 
 def _get_readings_and_anima(fallback_to_sensors: bool = False) -> tuple[SensorReadings | None, Anima | None]:

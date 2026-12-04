@@ -22,7 +22,7 @@ from typing import Any
 
 import psutil
 
-from .anima import sense_self
+from .anima import _SENSOR_RESIDUALS_UNSET, apply_stage2_hardware_safety, sense_self
 from .db_paths import BROKER_AGENCY_DB, resolve_db_path
 from .display.leds.brightness import estimate_instantaneous_brightness
 from .eisv_mapper import BODY_EISV_PROJECTION_SCHEMA, anima_to_body_eisv_projection
@@ -736,8 +736,11 @@ class CreatureRuntimeMixin:
         _mood_momentum: Any,
         _inner_life: Any,
         last_body_update_at: float,
+        sensor_residuals: Any = _SENSOR_RESIDUALS_UNSET,
+        neural_fallback: Any = None,
     ) -> tuple[Any, Any, list[dict[str, Any]], Any, float]:
-        # 2. Update Anima State with provenance-gated environmental light.
+        # 2. Update Anima State with provenance-gated environmental light and
+        # (once earned) Stage-2 self-relative sensor residuals.
         # Layer 2 salience remains visible as attention provenance. Light
         # salience does not amplify the clarity measurement.
         _body_now = time.monotonic()
@@ -748,6 +751,8 @@ class CreatureRuntimeMixin:
             readings,
             salience_weights=_salience,
             external_light_lux=_external_light_for_environment,
+            sensor_residuals=sensor_residuals,
+            neural_fallback=neural_fallback,
         )
         if raw_anima.clarity_attribution is not None:
             raw_anima.clarity_attribution["authority"] = (
@@ -756,6 +761,11 @@ class CreatureRuntimeMixin:
         anima = _mood_momentum.smooth(
             raw_anima, elapsed_seconds=_body_elapsed,
         )
+        if sensor_residuals is not _SENSOR_RESIDUALS_UNSET:
+            anima = apply_stage2_hardware_safety(anima, readings)
+            if isinstance(getattr(_mood_momentum, "_prev", None), dict):
+                _mood_momentum._prev["warmth"] = anima.warmth
+                _mood_momentum._prev["stability"] = anima.stability
         inner_state = _inner_life.update(
             raw_anima, anima, elapsed_seconds=_body_elapsed,
         )
@@ -1363,6 +1373,7 @@ class CreatureRuntimeMixin:
         _exp_state: dict[str, Any],
         _agency_led_brightness: float,
         sensor_residuals: Any = None,
+        sensor_residuals_stage2_active: bool = False,
     ) -> None:
         # 3b. Write to Shared Memory (Broker) - includes governance and metacognition
         body_anima = anima.to_dict()
@@ -1496,9 +1507,11 @@ class CreatureRuntimeMixin:
         if _agency_led_brightness != 1.0:
             shm_data["agency_led_brightness"] = _agency_led_brightness
 
-        # Shadow-only per-sensor self-relative residual telemetry (#79, #175)
+        # Per-sensor self-relative residual telemetry (#79, #175)
         if sensor_residuals is not None:
             shm_data["sensor_residuals"] = sensor_residuals
+        if sensor_residuals_stage2_active:
+            shm_data["sensor_residuals_stage2_active"] = True
 
         shm_client.write(shm_data)
 
