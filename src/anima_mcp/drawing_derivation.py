@@ -23,7 +23,7 @@ from __future__ import annotations
 import sqlite3
 from collections import defaultdict
 from datetime import datetime, timedelta
-from typing import Any, Collection, Dict, List, Optional
+from typing import Any, Collection, Dict, List, Mapping, Optional, Tuple, Union
 
 from .db_paths import resolve_db_path
 from .display.drawing_engine import curiosity_drain
@@ -41,10 +41,34 @@ MIN_SAMPLES_PER_ERA = 120
 MIN_INTERVALS_PER_PIECE = 4
 
 # Mirrors DrawingState.attention_exhausted() and completion_reason()'s
-# earned_composition branch; the looser of the two is what "reachable" means.
+# earned_composition branch; the looser of the two is what "reachable" means
+# when an era's mark budget is large enough to reach the [0, 1] bottom fifth.
 COMPOSITION_FLOOR = 0.2
 EXHAUSTION_FLOOR = 0.15
 CURIOSITY_START = 1.0  # DrawingState.reset()
+
+# Self-relative completion quantile for eras whose per-piece mark count is
+# structurally shorter than curiosity_drain's ~920-mark timescale (`field` ~544
+# marks) yet still spend the majority of their starting curiosity. Stated once,
+# never slid to pass: when `< 0.2` is unreachable across >= MIN_PIECES_FOR_FLOOR
+# pieces, a piece's curiosity is spent at p25(final_curiosity) provided p25 < 0.5
+# (more curiosity spent than unspent — whole-shape `geometric` ends via
+# `bailout_fatigue` in ~65 stamps at p25 ~ 0.92 and must honestly refuse rather
+# than relabel fatigue bail-outs as earned pride memories).
+FLOOR_PERCENTILE = 25
+MIN_PIECES_FOR_FLOOR = 20
+MAX_LEARNED_FLOOR = 0.5 * CURIOSITY_START
+
+# Geometric's behavioural coherence changed meaning in #275 (merged 2026-11-15):
+# giving each piece a 2-4 template vocabulary instead of all 16 shapes lowered
+# gesture entropy and shifted median coherence 0.37 -> 0.47 in #275's offline
+# simulation (CLAUDE.md) and 0.370 -> 0.486 on the live post-2026-11-16 corpus.
+# Pooling across that line places the median below p10 of post-#275 geometric
+# pieces, putting ~100% of current stamps on the regenerating branch. Same
+# next-midnight boundary rule as CLARITY_REBASED_AT below.
+COHERENCE_REBASED_AT: Dict[str, str] = {
+    "geometric": "2026-11-16T00:00:00",
+}
 
 # Earliest point in a piece's own mark count at which crossing is acceptable.
 MIN_CROSS_FRACTION = 0.5
@@ -64,26 +88,79 @@ def percentile(sorted_vals: List[float], pct: float) -> Optional[float]:
     return sorted_vals[lo] * (1 - frac) + sorted_vals[hi] * frac
 
 
-def load_samples(db_path: str, days: int = 90, max_rows: int = MAX_ROWS):
-    """Ordered per-piece trajectory samples grouped by era. Read-only.
+def _load_samples_with_truncation(
+    db_path: str,
+    days: int = 90,
+    max_rows: int = MAX_ROWS,
+    not_before: Optional[Union[str, Mapping[str, str]]] = COHERENCE_REBASED_AT,
+) -> Tuple[Dict[str, Dict[str, list]], int, bool]:
+    """Load eligible post-rebase trajectory rows in SQL before LIMIT.
 
-    marks_delta IS NULL marks a sample this process could not attribute (a
-    restart joined the piece mid-flight). Those intervals are dropped rather
-    than replayed as zero marks — an unknown delta is not an absent one.
+    Pieces that straddle a rebase timestamp are excluded whole (`not exists`
+    check on earlier/null rows of the same `(era, piece_uid)`), so `replay`
+    never starts a mid-flight piece from `curiosity = 1.0`.
     """
     since = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
+    clauses = [
+        "era is not null",
+        "coherence is not null",
+        "marks_delta is not null",
+        "marks_delta > 0",
+        "timestamp > ?",
+    ]
+    params: List[Any] = [since]
+
+    if isinstance(not_before, str) and not_before:
+        clauses.append("timestamp > ?")
+        params.append(not_before)
+        clauses.append(
+            "not exists ("
+            "  select 1 from drawing_trajectory as pre "
+            "  where pre.era = drawing_trajectory.era "
+            "    and pre.piece_uid = drawing_trajectory.piece_uid "
+            "    and (pre.timestamp is null or pre.timestamp <= ?)"
+            ")"
+        )
+        params.append(not_before)
+    elif isinstance(not_before, Mapping):
+        for rebase_era, rebase_ts in sorted(not_before.items()):
+            if not rebase_ts:
+                continue
+            clauses.append(
+                "("
+                "  era != ? "
+                "  or ("
+                "    timestamp > ? "
+                "    and not exists ("
+                "      select 1 from drawing_trajectory as pre "
+                "      where pre.era = drawing_trajectory.era "
+                "        and pre.piece_uid = drawing_trajectory.piece_uid "
+                "        and (pre.timestamp is null or pre.timestamp <= ?)"
+                "    )"
+                "  )"
+                ")"
+            )
+            params.extend([rebase_era, rebase_ts, rebase_ts])
+
+    eff_max = max(0, int(max_rows))
+    query = (
+        "select era, piece_uid, coherence, arc_phase, marks_delta "
+        "from drawing_trajectory "
+        f"where {' and '.join(clauses)} "
+        "order by era, piece_uid, elapsed_seconds limit ?"
+    )
+    params.append(eff_max + 1 if eff_max > 0 else 0)
+
     con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
-        rows = con.execute(
-            "select era, piece_uid, coherence, arc_phase, marks_delta "
-            "from drawing_trajectory "
-            "where era is not null and coherence is not null "
-            "  and marks_delta is not null and marks_delta > 0 "
-            "  and timestamp > ? "
-            "order by era, piece_uid, elapsed_seconds limit ?",
-            (since, max_rows)).fetchall()
+        rows = con.execute(query, params).fetchall()
     finally:
         con.close()
+
+    truncated = len(rows) > eff_max
+    if truncated:
+        rows = rows[:eff_max]
+
     by_era: Dict[str, Dict[str, list]] = defaultdict(lambda: defaultdict(list))
     for era, uid, coherence, arc_phase, marks_delta in rows:
         by_era[era][uid].append({
@@ -91,11 +168,31 @@ def load_samples(db_path: str, days: int = 90, max_rows: int = MAX_ROWS):
             "arc_phase": arc_phase or "opening",
             "marks_delta": int(marks_delta),
         })
-    return by_era, len(rows)
+    return by_era, len(rows), truncated
 
 
-def replay(intervals, pivot: float):
-    """Curiosity trace for one piece under `pivot`.
+def load_samples(
+    db_path: str,
+    days: int = 90,
+    max_rows: int = MAX_ROWS,
+    not_before: Optional[Union[str, Mapping[str, str]]] = COHERENCE_REBASED_AT,
+):
+    """Ordered per-piece trajectory samples grouped by era. Read-only.
+
+    marks_delta IS NULL marks a sample this process could not attribute (a
+    restart joined the piece mid-flight). Those intervals are dropped rather
+    than replayed as zero marks — an unknown delta is not an absent one.
+    `not_before` floors per-era windows at any behavioural-coherence rebase
+    (pass None only to deliberately read across one).
+    """
+    by_era, kept, _ = _load_samples_with_truncation(
+        db_path, days=days, max_rows=max_rows, not_before=not_before
+    )
+    return by_era, kept
+
+
+def replay(intervals, pivot: float, floor: float = COMPOSITION_FLOOR):
+    """Curiosity trace for one piece under `pivot` and completion `floor`.
 
     Returns (final_curiosity, marks_at_first_composition_cross_or_None, marks).
 
@@ -116,25 +213,70 @@ def replay(intervals, pivot: float):
             continue
         delta = curiosity_drain(iv["arc_phase"], iv["coherence"], pivot)
         if delta > 0:  # draining: monotonically down, floor at 0.0
-            if crossed_at is None and curiosity >= COMPOSITION_FLOOR:
-                # First k with curiosity - k*delta < COMPOSITION_FLOOR.
-                k = int((curiosity - COMPOSITION_FLOOR) / delta) + 1
+            if crossed_at is None and curiosity >= floor:
+                # First k with curiosity - k*delta < floor.
+                k = int((curiosity - floor) / delta) + 1
                 if k <= n:
                     crossed_at = marks_seen + k
             curiosity = max(0.0, curiosity - n * delta)
         elif delta < 0:  # regenerating: monotonically up, ceiling at 1.0
             curiosity = min(1.0, curiosity - n * delta)
         marks_seen += n
-        if crossed_at is None and curiosity < COMPOSITION_FLOOR:
+        if crossed_at is None and curiosity < floor:
             crossed_at = marks_seen
     return curiosity, crossed_at, marks_seen
 
 
-def evaluate(pieces, pivot: float) -> Dict[str, Any]:
-    """Replay every piece in an era under `pivot`. Returns a verdict.
+def _usable_finals(pieces, pivot: float) -> List[float]:
+    """Sorted end-of-piece curiosity values for usable traces under `pivot`."""
+    finals: List[float] = []
+    for intervals in pieces.values():
+        if len(intervals) < MIN_INTERVALS_PER_PIECE:
+            continue
+        final, _, total_marks = replay(intervals, pivot, COMPOSITION_FLOOR)
+        if total_marks > 0:
+            finals.append(final)
+    finals.sort()
+    return finals
+
+
+def derive_floor(finals: List[float]) -> Tuple[float, Optional[str]]:
+    """Return (floor, refusal_reason_or_None) from sorted replayed final curiosities.
+
+    Called only when the built-in COMPOSITION_FLOOR (0.2) is unreachable under
+    `pivot`. Shorter-mark eras (`field` ~544 marks) cannot reach 0.2 under
+    `curiosity_drain`'s ~920-mark step size for their own median coherence pivot,
+    yet genuinely spend the majority of their starting curiosity (`p25 < 0.5`).
+    Eras that end before spending half their curiosity (whole-shape `geometric`,
+    ~65 stamps via `bailout_fatigue` with `p25 ~ 0.92`) refuse honestly rather
+    than relabeling fatigue bail-outs as `earned_composition` pride memories.
+    """
+    if not finals:
+        return COMPOSITION_FLOOR, "no piece had enough usable intervals"
+    q_lo = round(percentile(finals, FLOOR_PERCENTILE) or 0.0, 4)
+    if q_lo <= COMPOSITION_FLOOR:
+        return COMPOSITION_FLOOR, None
+    if q_lo >= MAX_LEARNED_FLOOR:
+        return q_lo, (
+            f"unreachable: lower-quartile final curiosity is {q_lo} "
+            f"(>= {MAX_LEARNED_FLOOR}) — pieces end before spending half their "
+            "curiosity, so curiosity cannot honestly gate completion in this era"
+        )
+    q_hi = round(percentile(finals, 100 - FLOOR_PERCENTILE) or 0.0, 4)
+    if not q_lo < q_hi:
+        return q_lo, (
+            f"unreachable: final curiosity range is degenerate (p{FLOOR_PERCENTILE}={q_lo}, "
+            f"p{100 - FLOOR_PERCENTILE}={q_hi}) and never reaches < {COMPOSITION_FLOOR} — "
+            "the gate stays dead, which is the defect this derivation exists to remove"
+        )
+    return q_lo, None
+
+
+def evaluate(pieces, pivot: float, floor: float = COMPOSITION_FLOOR) -> Dict[str, Any]:
+    """Replay every piece in an era under `pivot` and `floor`. Returns a verdict.
 
     Two refusals, opposite failure modes:
-      unreachable — no piece crosses the composition floor. That is today's bug
+      unreachable — no piece crosses `floor`. That is today's bug
                     at a different pivot: a dead gate traded for a dead gate.
       premature   — the median piece crosses before MIN_CROSS_FRACTION of its
                     marks. Pieces would end before they are worked, worse than
@@ -144,7 +286,7 @@ def evaluate(pieces, pivot: float) -> Dict[str, Any]:
     for intervals in pieces.values():
         if len(intervals) < MIN_INTERVALS_PER_PIECE:
             continue
-        final, crossed_at, total_marks = replay(intervals, pivot)
+        final, crossed_at, total_marks = replay(intervals, pivot, floor)
         if total_marks <= 0:
             continue
         traces.append({
@@ -152,11 +294,12 @@ def evaluate(pieces, pivot: float) -> Dict[str, Any]:
             "cross_fraction": (crossed_at / total_marks) if crossed_at else None,
         })
     if not traces:
-        return {"ok": False, "traces": 0,
+        return {"ok": False, "traces": 0, "floor": floor,
                 "reason": "no piece had enough usable intervals"}
     crossings = [t for t in traces if t["crossed_at"] is not None]
     verdict: Dict[str, Any] = {
         "traces": len(traces),
+        "floor": floor,
         "reached_composition_floor": len(crossings),
         "reach_rate": round(len(crossings) / len(traces), 3),
         "median_final_curiosity": round(
@@ -165,7 +308,7 @@ def evaluate(pieces, pivot: float) -> Dict[str, Any]:
     if not crossings:
         verdict.update(ok=False, reason=(
             f"unreachable: no replayed piece reaches curiosity < "
-            f"{COMPOSITION_FLOOR} under this pivot — the gate stays dead, "
+            f"{floor} under this pivot — the gate stays dead, "
             "which is the defect this derivation exists to remove"))
         return verdict
     median_fraction = percentile(
@@ -203,13 +346,51 @@ def derive(by_era, total: int):
         entry["coherence_range"] = [round(coherence[0], 4), round(coherence[-1], 4)]
         entry["pivot"] = pivot
         # The built-in beside the proposal: the report should show the change,
-        # not only the destination. The built-in is what is running right now.
-        entry["baseline_builtin"] = evaluate(pieces, 0.4)
-        verdict = evaluate(pieces, pivot)
+        # not only the destination. The built-in is what runs without overrides.
+        entry["baseline_builtin"] = evaluate(pieces, 0.4, COMPOSITION_FLOOR)
+        # Always test the built-in 0.2 floor first: an era whose pieces already
+        # cross 0.2 in time (even if they later regenerate above 0.2) keeps 0.2.
+        builtin_floor_verdict = evaluate(pieces, pivot, COMPOSITION_FLOOR)
+        if builtin_floor_verdict.get("ok") or (
+            builtin_floor_verdict.get("reached_composition_floor", 0) > 0
+        ):
+            floor = COMPOSITION_FLOOR
+            entry["floor"] = floor
+            verdict = builtin_floor_verdict
+        else:
+            finals = _usable_finals(pieces, pivot)
+            if 0 < len(finals) < MIN_PIECES_FOR_FLOOR:
+                floor = COMPOSITION_FLOOR
+                reason = (
+                    f"only {len(finals)} usable pieces (< {MIN_PIECES_FOR_FLOOR}) "
+                    "for per-piece floor derivation; keeping existing/built-in"
+                )
+                entry["floor"] = floor
+                entry["insufficient_evidence"] = True
+                entry["reason"] = reason
+                verdict = dict(builtin_floor_verdict, ok=False, reason=reason)
+            else:
+                cand_floor, floor_refused = derive_floor(finals)
+                if floor_refused is not None:
+                    floor = COMPOSITION_FLOOR
+                    entry["floor"] = floor
+                    entry["proposed_floor"] = cand_floor
+                    verdict = dict(
+                        builtin_floor_verdict,
+                        proposed_floor=cand_floor,
+                        ok=False,
+                        reason=floor_refused,
+                    )
+                else:
+                    floor = cand_floor
+                    entry["floor"] = floor
+                    verdict = evaluate(pieces, pivot, floor)
         entry["verdict"] = verdict
         entry["emitted"] = bool(verdict.get("ok"))
         if verdict.get("ok"):
             thresholds[f"CURIOSITY_PIVOT_{era}"] = pivot
+            if floor > COMPOSITION_FLOOR:
+                thresholds[f"CURIOSITY_FLOOR_{era}"] = floor
         report[era] = entry
     return thresholds, report
 
@@ -287,8 +468,12 @@ def channel_report(db_path: Optional[str] = None, days: int = 90) -> Dict[str, A
     return out
 
 
-def derive_report(db_path: Optional[str] = None, days: int = 90,
-                  max_rows: int = MAX_ROWS) -> Dict[str, Any]:
+def derive_report(
+    db_path: Optional[str] = None,
+    days: int = 90,
+    max_rows: int = MAX_ROWS,
+    not_before: Optional[Union[str, Mapping[str, str]]] = COHERENCE_REBASED_AT,
+) -> Dict[str, Any]:
     """Full read-only report. Never raises — diagnostics must not break.
 
     Fails toward *unknown*: a missing table, unreadable database or bad row
@@ -297,7 +482,9 @@ def derive_report(db_path: Optional[str] = None, days: int = 90,
     """
     path = resolve_db_path(db_path)
     try:
-        by_era, total = load_samples(path, days=days, max_rows=max_rows)
+        by_era, total, truncated = _load_samples_with_truncation(
+            path, days=days, max_rows=max_rows, not_before=not_before
+        )
     except sqlite3.Error as e:
         return {"available": False, "reason": f"database unreadable: {e}",
                 "db_path": path}
@@ -310,7 +497,7 @@ def derive_report(db_path: Optional[str] = None, days: int = 90,
         "db_path": path,
         "days": days,
         "usable_intervals": total,
-        "truncated": total >= max_rows,
+        "truncated": truncated,
         "eras": report,
         "thresholds": thresholds,
         "apply_with": (
@@ -418,27 +605,31 @@ def merge_coverage(existing: Optional[Dict[str, Any]],
     return out
 
 
+_CURIOSITY_PREFIXES = ("CURIOSITY_PIVOT_", "CURIOSITY_FLOOR_")
+
+
 def merge_curiosity(existing: Optional[Dict[str, Any]],
                     emitted: Dict[str, float],
                     evaluated_eras: Optional[Collection[str]] = None
                     ) -> Dict[str, Any]:
-    """drawing_thresholds with the CURIOSITY_PIVOT_* family updated.
+    """drawing_thresholds with CURIOSITY_PIVOT_* and CURIOSITY_FLOOR_* updated.
 
-    With `evaluated_eras=None` (the operator script) every pivot not emitted
-    this run is dropped, so a since-retired era stops being steered by a
-    number nothing re-verified. The weekly self-derivation passes the eras it
-    actually evaluated: a pivot is dropped only when its era was examined and
-    failed. An era simply not drawn in the window keeps its pivot — auto-rotate
-    is off by default, so most eras go unvisited for months, and dropping their
-    pivots would fall back to the built-in 0.4 that is known to be unreachable.
-    COVERAGE_* and any other keys are always preserved.
+    With `evaluated_eras=None` (the operator script) every curiosity key not
+    emitted this run is dropped, so a since-retired era stops being steered by
+    a number nothing re-verified. The weekly self-derivation passes the eras it
+    actually evaluated: keys for an era are replaced/dropped only when that era
+    was examined. An era simply not drawn in the window keeps both its pivot
+    and floor — auto-rotate is off by default, so most eras go unvisited for
+    months, and dropping them would fall back to the built-ins known to be
+    unreachable. COVERAGE_* and any other keys are always preserved.
     """
     def keep(key: str) -> bool:
-        if not key.startswith("CURIOSITY_PIVOT_"):
-            return True
-        if evaluated_eras is None:
-            return False
-        return key[len("CURIOSITY_PIVOT_"):] not in evaluated_eras
+        for prefix in _CURIOSITY_PREFIXES:
+            if key.startswith(prefix):
+                if evaluated_eras is None:
+                    return False
+                return key[len(prefix):] not in evaluated_eras
+        return True
 
     out = {k: v for k, v in (existing or {}).items() if keep(k)}
     out.update(emitted)

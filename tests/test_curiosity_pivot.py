@@ -33,7 +33,12 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from anima_mcp.display.drawing_engine import (  # noqa: E402
+    CanvasState,
+    DrawingState,
+    _DEFAULT_COMPOSITION_FLOOR,
     _DEFAULT_CURIOSITY_PIVOT,
+    _DEFAULT_EXHAUSTION_FLOOR,
+    _curiosity_floors,
     _curiosity_pivot,
     curiosity_drain,
 )
@@ -179,6 +184,53 @@ class TestCuriosityPivotLookup:
         assert curiosity_drain("developing", 0.60, _curiosity_pivot("resonance")) < 0
         assert curiosity_drain("developing", 0.60, _curiosity_pivot("gestural")) > 0
 
+    def test_floor_defaults_and_depletion_proportional_exhaustion(self, monkeypatch):
+        self._cal(monkeypatch, {})
+        assert _curiosity_floors("field") == (
+            _DEFAULT_COMPOSITION_FLOOR,
+            _DEFAULT_EXHAUSTION_FLOOR,
+        )
+        assert _curiosity_floors(None) == (0.2, 0.15)
+
+        self._cal(monkeypatch, {
+            "CURIOSITY_FLOOR_field": 0.4201,
+            "CURIOSITY_FLOOR_geometric": 0.9176,
+        })
+        f_comp, f_exh = _curiosity_floors("field")
+        assert f_comp == pytest.approx(0.4201)
+        assert 0.0 < f_exh < f_comp < 0.5
+        # Floors >= 0.5 (<50% curiosity spent) are rejected so fatigue bail-outs
+        # cannot be relabeled as earned_composition pride memories.
+        assert _curiosity_floors("geometric") == (0.2, 0.15)
+
+    @pytest.mark.parametrize(
+        "bad",
+        [0.0, 0.5, 0.91, 1.0, -0.1, 1.2, True, False, float("nan"), "bad", None],
+    )
+    def test_invalid_floor_falls_back_to_defaults(self, monkeypatch, bad):
+        self._cal(monkeypatch, {"CURIOSITY_FLOOR_field": bad})
+        assert _curiosity_floors("field") == (0.2, 0.15)
+
+    def test_completion_reason_consumes_per_era_curiosity_floor(self, monkeypatch):
+        self._cal(monkeypatch, {"CURIOSITY_FLOOR_field": 0.42})
+        canvas = CanvasState()
+        canvas._era_name = "field"
+        # Populate balanced quadrants (~9% density) so satisfaction > 0.7
+        for qx in (40, 180):
+            for qy in (40, 180):
+                for dx in range(36):
+                    for dy in range(36):
+                        canvas.draw_pixel(qx + dx, qy + dy, (200, 120, 60))
+        canvas.coherence_history = [0.65] * 20
+
+        st = DrawingState()
+        st.curiosity = 0.40  # < 0.42 field floor, > 0.2 built-in
+        assert st.completion_reason(canvas) == "earned_composition"
+
+        # Un-derived era on the exact same canvas still requires < 0.2
+        canvas._era_name = "resonance"
+        assert st.completion_reason(canvas) is None
+
 
 # ---------------------------------------------------------------------------
 # The derivation script
@@ -302,6 +354,233 @@ class TestDerivationScript:
         r = self._run("--db", str(db), "--days", "90")
         assert r.returncode == 0, r.stderr
         assert cfg.read_text() == original
+
+    def test_derives_self_relative_floor_for_shorter_mark_eras(self, tmp_path):
+        """Field (~540 marks) spends >50% of starting curiosity (p25 < 0.5) yet
+        sits above hardcoded 0.2, so it emits CURIOSITY_PIVOT_field and
+        CURIOSITY_FLOOR_field. Post-#275 geometric (~66 marks) ends via fatigue
+        with ~92% curiosity remaining (p25 >= 0.5) and honestly refuses rather
+        than fabricating pride memories."""
+        db = tmp_path / "varied.db"
+        con = sqlite3.connect(db)
+        con.execute("""create table drawing_trajectory (
+            era text, piece_uid text, timestamp text, elapsed_seconds real,
+            coherence real, arc_phase text, marks_delta integer,
+            mark_count integer)""")
+        rebase_dt = datetime.fromisoformat(dd.COHERENCE_REBASED_AT["geometric"])
+        base = max(datetime.now() - timedelta(days=10), rebase_dt + timedelta(days=1))
+        rows = []
+        # Field-shaped: 30 pieces x 20 intervals (~540 marks), coherence ~0.31
+        for p in range(30):
+            piece_bias = ((p % 10) - 4.5) * 0.005
+            mpi = 24 + (p % 7)
+            for i in range(20):
+                c = 0.31 + piece_bias + 0.06 * _OFFSETS[(i + p) % len(_OFFSETS)]
+                rows.append((
+                    "field", f"field-{p}",
+                    (base + timedelta(minutes=5 * (p * 20 + i))).isoformat(timespec="seconds"),
+                    300.0 * i, c, "developing", mpi, mpi * (i + 1),
+                ))
+        # Post-#275 geometric-shaped: 25 pieces x 6 intervals (~66 marks), coherence ~0.486
+        for p in range(25):
+            piece_bias = ((p % 9) - 4.0) * 0.015
+            mpi = 10 + (p % 3)
+            for i in range(6):
+                c = 0.486 + piece_bias + 0.04 * _OFFSETS[(i + p) % len(_OFFSETS)]
+                rows.append((
+                    "geometric", f"geo-{p}",
+                    (base + timedelta(minutes=5 * (600 + p * 6 + i))).isoformat(timespec="seconds"),
+                    300.0 * i, c, "developing", mpi, mpi * (i + 1),
+                ))
+        con.executemany(
+            "insert into drawing_trajectory values (?,?,?,?,?,?,?,?)", rows)
+        con.commit()
+        con.close()
+
+        r = self._run("--db", str(db), "--days", "90")
+        assert r.returncode == 0, r.stderr
+        out = json.loads(r.stdout)
+        assert 0.25 < out["CURIOSITY_PIVOT_field"] < 0.37
+        assert 0.20 < out["CURIOSITY_FLOOR_field"] < 0.50
+        assert "CURIOSITY_PIVOT_geometric" not in out
+        assert "CURIOSITY_FLOOR_geometric" not in out
+        report = json.loads(r.stderr[r.stderr.index("{"):])["report"]
+        geo_v = report["geometric"]["verdict"]
+        assert geo_v["ok"] is False
+        assert geo_v["floor"] == 0.2
+        assert geo_v["reached_composition_floor"] == 0
+        assert geo_v["proposed_floor"] > 0.85
+        assert "before spending half their curiosity" in geo_v["reason"]
+
+    def test_pre_rebase_geometric_rows_excluded_by_default(self, tmp_path):
+        """#275 shifted geometric coherence 0.37 -> 0.486; pre-2026-11-16 rows
+        are excluded unless the operator passes --not-before none."""
+        db = tmp_path / "pre_rebase.db"
+        con = sqlite3.connect(db)
+        con.execute("""create table drawing_trajectory (
+            era text, piece_uid text, timestamp text, elapsed_seconds real,
+            coherence real, arc_phase text, marks_delta integer,
+            mark_count integer)""")
+        old_base = datetime(2026, 11, 1, 12, 0, 0)
+        days_span = max(90, (datetime.now() - old_base).days + 30)
+        rows = []
+        for p in range(30):
+            for i in range(20):
+                c = 0.37 + 0.05 * _OFFSETS[(i + p) % len(_OFFSETS)]
+                rows.append((
+                    "geometric", f"geo-{p}",
+                    (old_base + timedelta(minutes=5 * (p * 20 + i))).isoformat(timespec="seconds"),
+                    300.0 * i, c, "developing", 60, 60 * (i + 1),
+                ))
+        con.executemany(
+            "insert into drawing_trajectory values (?,?,?,?,?,?,?,?)", rows)
+        con.commit()
+        con.close()
+
+        refused = self._run("--db", str(db), "--days", str(days_span))
+        assert refused.returncode != 0
+        allowed = self._run(
+            "--db", str(db), "--days", str(days_span), "--not-before", "none"
+        )
+        assert allowed.returncode == 0, allowed.stderr
+
+    def test_not_before_override_scopes_to_rebased_or_named_eras(self, tmp_path):
+        """Explicit --not-before <ISO> or --not-before geometric=<ISO> must not
+        delete non-rebased eras drawn before that timestamp on --apply."""
+        db = tmp_path / "scoped_not_before.db"
+        con = sqlite3.connect(db)
+        con.execute("""create table drawing_trajectory (
+            era text, piece_uid text, timestamp text, elapsed_seconds real,
+            coherence real, arc_phase text, marks_delta integer,
+            mark_count integer)""")
+        now = datetime.now()
+        field_base = now - timedelta(days=20)
+        cutoff = (now - timedelta(days=10)).isoformat(timespec="seconds")
+        rows = []
+        for p in range(30):
+            piece_bias = ((p % 10) - 4.5) * 0.005
+            mpi = 24 + (p % 7)
+            for i in range(20):
+                c = 0.31 + piece_bias + 0.06 * _OFFSETS[(i + p) % len(_OFFSETS)]
+                rows.append((
+                    "field", f"field-{p}",
+                    (field_base + timedelta(minutes=5 * (p * 20 + i))).isoformat(timespec="seconds"),
+                    300.0 * i, c, "developing", mpi, mpi * (i + 1),
+                ))
+        con.executemany(
+            "insert into drawing_trajectory values (?,?,?,?,?,?,?,?)", rows)
+        con.commit()
+        con.close()
+
+        cfg = tmp_path / "anima_config.json"
+        cfg.write_text(json.dumps({"nervous_system": {"drawing_thresholds": {}}}))
+        for arg in (cutoff, f"geometric={cutoff}"):
+            r = self._run(
+                "--db", str(db), "--days", "90", "--not-before", arg, "--apply", str(cfg)
+            )
+            assert r.returncode == 0, r.stderr
+            saved = json.loads(cfg.read_text())["nervous_system"]["drawing_thresholds"]
+            assert "CURIOSITY_PIVOT_field" in saved
+            assert "CURIOSITY_FLOOR_field" in saved
+
+        all_cut = self._run(
+            "--db", str(db), "--days", "90", "--not-before", f"all={cutoff}"
+        )
+        assert all_cut.returncode != 0
+
+    def test_builtin_floor_checked_before_derived_floor_when_curiosity_regenerates(self):
+        """Pieces that cross < 0.2 mid-piece and later regenerate to a uniform
+        final curiosity > 0.2 still pass the first-crossing contract at 0.2."""
+        pieces = {}
+        for p in range(25):
+            # 10 intervals (600 marks): first 5 drain below 0.2 at mark 334
+            # (55.7% >= 50%), last 5 regenerate so every piece ends at 0.3225.
+            ivs = [
+                {"coherence": 0.20, "arc_phase": "developing", "marks_delta": 70}
+                for _ in range(5)
+            ] + [
+                {"coherence": 0.65, "arc_phase": "developing", "marks_delta": 50}
+                for _ in range(5)
+            ]
+            pieces[f"res-{p}"] = ivs
+        thresholds, report = dd.derive({"resonance": pieces}, total=600)
+        assert "CURIOSITY_PIVOT_resonance" in thresholds
+        assert "CURIOSITY_FLOOR_resonance" not in thresholds
+        assert report["resonance"]["floor"] == 0.2
+        assert report["resonance"]["verdict"]["ok"] is True
+
+    def test_per_piece_floor_requires_minimum_distinct_pieces(self):
+        """120 intervals across only 2 pieces is insufficient per-piece evidence
+        to estimate a quartile floor — must not emit CURIOSITY_FLOOR_<era>."""
+        field_pieces = {}
+        for p in range(2):
+            bias = -0.02 if p == 0 else 0.02
+            field_pieces[f"field-{p}"] = [
+                {
+                    "coherence": 0.31 + bias + 0.05 * _OFFSETS[i % len(_OFFSETS)],
+                    "arc_phase": "developing",
+                    "marks_delta": 9,
+                }
+                for i in range(60)
+            ]
+        thresholds, report = dd.derive({"field": field_pieces}, total=600)
+        assert "CURIOSITY_PIVOT_field" not in thresholds
+        assert "CURIOSITY_FLOOR_field" not in thresholds
+        assert report["field"]["insufficient_evidence"] is True
+        assert report["field"]["emitted"] is False
+
+    def test_sql_rebase_filter_runs_before_limit_and_excludes_straddling_pieces(
+        self, tmp_path
+    ):
+        """Pre-rebase rows must not consume LIMIT max_rows, and pieces straddling
+        the rebase cutoff are excluded whole rather than replayed mid-piece."""
+        db = tmp_path / "limit_rebase.db"
+        con = sqlite3.connect(db)
+        con.execute("""create table drawing_trajectory (
+            era text, piece_uid text, timestamp text, elapsed_seconds real,
+            coherence real, arc_phase text, marks_delta integer,
+            mark_count integer)""")
+        cutoff_dt = datetime.fromisoformat(dd.COHERENCE_REBASED_AT["geometric"])
+        days_span = max(90, (datetime.now() - (cutoff_dt - timedelta(days=5))).days + 30)
+        rows = []
+        # 50 pre-rebase rows
+        for i in range(50):
+            rows.append((
+                "geometric", f"old-{i // 5}",
+                (cutoff_dt - timedelta(hours=24) + timedelta(minutes=5 * i)).isoformat(timespec="seconds"),
+                300.0 * (i % 5), 0.35, "developing", 10, 10,
+            ))
+        # 1 straddling piece: 2 rows <= cutoff, 4 rows > cutoff
+        for i in range(6):
+            ts = cutoff_dt + timedelta(minutes=5 * (i - 2))
+            rows.append((
+                "geometric", "geo-straddle",
+                ts.isoformat(timespec="seconds"),
+                300.0 * i, 0.48, "developing", 10, 10 * (i + 1),
+            ))
+        # 20 clean post-rebase rows across 4 pieces
+        for i in range(20):
+            rows.append((
+                "geometric", f"post-{i // 5}",
+                (cutoff_dt + timedelta(hours=2) + timedelta(minutes=5 * i)).isoformat(timespec="seconds"),
+                300.0 * (i % 5), 0.48, "developing", 10, 10 * ((i % 5) + 1),
+            ))
+        con.executemany(
+            "insert into drawing_trajectory values (?,?,?,?,?,?,?,?)", rows)
+        con.commit()
+        con.close()
+
+        by_era, kept = dd.load_samples(str(db), days=days_span, max_rows=20)
+        assert kept == 20
+        assert set(by_era["geometric"]) == {"post-0", "post-1", "post-2", "post-3"}
+
+        rep_exact = dd.derive_report(str(db), days=days_span, max_rows=20)
+        assert rep_exact["usable_intervals"] == 20
+        assert rep_exact["truncated"] is False
+
+        rep_trunc = dd.derive_report(str(db), days=days_span, max_rows=19)
+        assert rep_trunc["usable_intervals"] == 19
+        assert rep_trunc["truncated"] is True
 
 
 # ---------------------------------------------------------------------------

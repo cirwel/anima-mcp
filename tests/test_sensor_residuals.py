@@ -340,9 +340,11 @@ def test_disk_percent_excluded_from_stability_and_composites(tmp_path: Path):
         auto_load=False,
     )
     _feed_varying_cycle(tracker, 10)
-    # Huge spike on disk_percent must NOT affect stability composite at all
-    snap_a = tracker.observe(_make_readings(disk_percent=42.0), now=1_800_000_000.0)
-    # Use a fresh identical tracker and inject disk_percent=99.9
+    # Huge spike on disk_percent or eeg_delta_power must NOT affect stability composite at all
+    snap_a = tracker.observe(
+        _make_readings(disk_percent=42.0, eeg_delta_power=0.75), now=1_800_000_000.0
+    )
+    # Use a fresh identical tracker and inject disk_percent=99.9 + eeg_delta_power=0.01 spike
     tracker_b = SensorResidualTracker(
         tmp_path / "sr_b.json",
         min_samples=5,
@@ -350,13 +352,21 @@ def test_disk_percent_excluded_from_stability_and_composites(tmp_path: Path):
         auto_load=False,
     )
     _feed_varying_cycle(tracker_b, 10)
-    snap_b = tracker_b.observe(_make_readings(disk_percent=99.9), now=1_800_000_000.0)
+    snap_b = tracker_b.observe(
+        _make_readings(disk_percent=99.9, eeg_delta_power=0.01), now=1_800_000_000.0
+    )
 
     assert snap_a["channels"]["disk_percent"]["non_stationary"] is True
     assert snap_b["channels"]["disk_percent"]["z"] > 10.0
-    assert snap_a["composites"]["stability"] == snap_b["composites"]["stability"]
-    assert "disk_percent" in snap_b["composites"]["stability"]["excluded_channels"]
-    assert "disk_percent" not in snap_b["composites"]["stability"]["contributors"]
+    assert abs(snap_b["channels"]["eeg_delta_power"]["z"]) > 5.0
+    stab_b = snap_b["composites"]["stability"]
+    assert snap_a["composites"]["stability"] == stab_b
+    assert stab_b["expected_contributors"] == 4
+    assert stab_b["excluded_channels"] == ["disk_percent", "eeg_delta_power"]
+    assert "cpu_percent" in stab_b["excluded_reasons"]["eeg_delta_power"]
+    assert "non-stationary" in stab_b["excluded_reasons"]["disk_percent"]
+    assert "disk_percent" not in stab_b["contributors"]
+    assert "eeg_delta_power" not in stab_b["contributors"]
 
 
 def test_stability_composite_requires_min_contributors(tmp_path: Path):
@@ -368,12 +378,13 @@ def test_stability_composite_requires_min_contributors(tmp_path: Path):
     )
     _feed_varying_cycle(tracker, 10)
 
-    # Drop 3 of the 5 stability channels -> only 2 contributors (< 3) -> insufficient
+    # Drop 2 of the 4 orthogonal stability channels -> only 2 contributors (< 3) -> insufficient
+    # (even when eeg_delta_power is warm and present!)
     snap = tracker.observe(
         _make_readings(
             humidity_pct=None,
             pressure_hpa=None,
-            eeg_delta_power=None,
+            eeg_delta_power=0.80,
             memory_percent=36.0,
             eeg_theta_power=0.18,
         ),
@@ -382,6 +393,8 @@ def test_stability_composite_requires_min_contributors(tmp_path: Path):
     stab = snap["composites"]["stability"]
     assert stab["status"] == "insufficient"
     assert stab["contributor_count"] == 2
+    assert stab["expected_contributors"] == 4
+    assert stab["excluded_channels"] == ["disk_percent", "eeg_delta_power"]
     assert stab["mean_abs_z"] is None
     assert stab["overlap_note"]
 
@@ -445,17 +458,35 @@ def test_persistence_roundtrip_clock_step_and_corrupt_quarantine(tmp_path: Path)
     assert detail["snapshot_age_s"] == 0.0
     assert detail["channels"]["ambient_temp_c"]["last_valid_age_s"] == 0.0
 
-    # Bumping comparison_version keeps Welford baselines but resets comparison stats
+    # Bumping comparison_version (e.g. v1 5-channel -> v2 4-channel stability)
+    # keeps Welford baselines while resetting correlations, histograms, and any latch
+    assert COMPARISON_VERSION == 2
     saved_obj = json.loads(p.read_text())
     assert saved_obj["comparison_version"] == COMPARISON_VERSION
-    saved_obj["comparison_version"] = COMPARISON_VERSION + 1
+    saved_obj["comparison_version"] = 1
+    saved_obj["stage2_latched"] = True
+    saved_obj["stage2_active"] = True
+    saved_obj["authority"] = "broker_self_relative_residuals"
+    saved_obj["moves_no_gate"] = False
     p.write_text(json.dumps(saved_obj))
-    restarted_comp = SensorResidualTracker(p, min_samples=5, window_samples=50, auto_load=True)
-    assert restarted_comp.bands["ambient_temp_c"].mean == pytest.approx(
-        tracker.bands["ambient_temp_c"].mean
-    )
-    assert sum(restarted_comp.bands["ambient_temp_c"].z_abs_histogram.values()) == 0
-    assert restarted_comp.correlations["warmth_signed_z_vs_current_warmth"].n == 0
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("ANIMA_SENSOR_RESIDUALS_MODE", "auto")
+        restarted_comp = SensorResidualTracker(
+            p, min_samples=5, window_samples=50, auto_load=True
+        )
+        assert restarted_comp.bands["ambient_temp_c"].n == tracker.bands["ambient_temp_c"].n
+        assert restarted_comp.bands["ambient_temp_c"].mean == pytest.approx(
+            tracker.bands["ambient_temp_c"].mean
+        )
+        assert sum(restarted_comp.bands["ambient_temp_c"].z_abs_histogram.values()) == 0
+        assert restarted_comp.correlations["warmth_signed_z_vs_current_warmth"].n == 0
+        assert restarted_comp.correlations["stability_mean_abs_z_vs_current_stability"].n == 0
+        assert restarted_comp.observed_ticks == 0
+        assert restarted_comp.stage2_active is False
+    ro_v1 = load_persisted_sensor_residuals(p)
+    assert ro_v1["stage2_latched"] is False
+    assert ro_v1["stage2_active"] is False
+    assert ro_v1["observed_ticks"] == 0
 
     # Corrupt file is quarantined to .corrupt and cold-starts safely
     p.write_text("{corrupt json")

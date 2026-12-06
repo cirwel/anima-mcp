@@ -581,18 +581,31 @@ split for an era reaching 0.8, and nearly always true for one capping at 0.5.
 per sample, so the threshold is set from Lumen's own distribution instead of
 guessed at — which is the entire reason the instrumentation landed first.
 
-The pivot is now **per-era and calibration-derived**: `curiosity_drain()` is the
-single pure function holding the formula, `_curiosity_pivot(era)` reads
-`CURIOSITY_PIVOT_<era>` from `nervous_system.drawing_thresholds`, and
-`scripts/derive_curiosity_thresholds.py` derives it as that era's own **median**
-coherence. Absent keys fall back to the built-in 0.4, so an un-derived
-deployment behaves exactly as before. The derivation *imports* `curiosity_drain`
-rather than re-implementing it and replays each piece mark by mark against the
-corpus, refusing to emit a pivot that is **unreachable** (no piece crosses
-curiosity < 0.2 — a dead gate traded for a dead gate) or **premature** (the
-median piece crosses before half its marks). It refuses rather than sliding the
-percentile until the simulation passes; a contract that adjusts itself to pass
-is a tuned constant wearing a contract's clothes.
+The pivot and completion floor are now **per-era and calibration-derived**:
+`curiosity_drain()` is the single pure function holding the formula,
+`_curiosity_pivot(era)` reads `CURIOSITY_PIVOT_<era>`, and
+`_curiosity_floors(era)` reads `CURIOSITY_FLOOR_<era>` (scaling
+`attention_exhausted` proportionally in depletion space `1 - curiosity`) from
+`nervous_system.drawing_thresholds`. Absent keys fall back to the built-in `0.4`
+pivot and `(0.2, 0.15)` floors, so an un-derived deployment behaves exactly as
+before. `scripts/derive_curiosity_thresholds.py` (`anima_mcp/drawing_derivation.py`)
+derives each era's pivot as its own **median** coherence (filtering rebased eras
+in SQL before `LIMIT` via `COHERENCE_REBASED_AT`, excluding whole straddling
+pieces), then replays every piece mark by mark against `COMPOSITION_FLOOR = 0.2`
+first. Eras that already cross `< 0.2` in time (`pointillist`, `resonance`,
+`gestural`) keep `0.2` and emit only `CURIOSITY_PIVOT_<era>`. When `< 0.2` is
+unreachable across `>= 20` pieces (`MIN_PIECES_FOR_FLOOR`) because an era's
+mark count is shorter than `curiosity_drain`'s ~920-mark step size (`field` ~545
+marks), `derive_floor()` sets `CURIOSITY_FLOOR_<era>` at `p25` of replayed
+end-of-piece curiosity **only** if `p25 < 0.5` (majority of starting curiosity
+spent) and `p25 < p75` (non-degenerate spread), and `evaluate()` still checks
+against **premature** crossings (`median_cross_fraction >= 0.5`). Whole-shape
+`geometric` (~65 stamps ending via `bailout_fatigue` with `p25 = 0.918 >= 0.5`
+curiosity still unspent) therefore **refuses honestly** (Invariant 2) rather
+than relabeling fatigue bail-outs as `earned_composition` pride memories. It
+refuses rather than sliding the percentile until the simulation passes; a
+contract that adjusts itself to pass is a tuned constant wearing a contract's
+clothes.
 
 ⚠️ **No derivation has ever been applied to Lumen.** Measured 2026-08-29 via
 `get_calibration`: `drawing_thresholds: {}`, `face_thresholds: {}`,
@@ -834,10 +847,12 @@ gesture it is. Median piece length: 71 stamps before, 67 after.
 `bailout_fatigue` itself (`fatigue > 0.90`) is untouched. Side effects, all
 measured: pixels per piece fall ~25% (mean 12.8k → 9.6k; stamps on an anchor
 overlap), pieces reaching the 15,000px ceiling go 27/120 → 12/120, and
-geometric's behavioural coherence rises 0.37 → 0.47 (lower gesture entropy) —
+geometric's behavioural coherence rises 0.37 → 0.47 in simulation (**0.486**
+measured live post-2026-11-16, lower gesture entropy) —
 still unable to exceed 0.6, so no earned path newly fires. Geometric rows in
-`drawing_records` before and after 2026-11-12 are therefore not one
-population for pixel count or coherence.
+`drawing_records` and `drawing_trajectory` before and after 2026-11-16 are
+therefore not one population for pixel count or coherence (`COHERENCE_REBASED_AT`
+floors `geometric` at `2026-11-16T00:00:00`).
 
 **The other four eras, looked at as pictures (2026-11-12).** All five eras were
 rendered through the real engine and judged by eye, which had not been done
@@ -1062,7 +1077,7 @@ answered in the Light Sensor section above.
 
 ### Self-Relative Sensor Residuals (`#79`, `#175`)
 
-`SensorResidualTracker` (`sensor_residuals.py`, persisted in `~/.anima/sensor_residuals.json` by the broker only; `anima.py` never imports it) tracks Welford-then-EW baselines (`DEFAULT_MIN_SAMPLES = 43,200` / ~24h diurnal warm-up, `DEFAULT_WINDOW_SAMPLES = 302,400` / ~7d horizon at 2s broker ticks) with a 60-tick deferred identical-value frozen guard on physical I2C channels.
+`SensorResidualTracker` (`sensor_residuals.py`, persisted in `~/.anima/sensor_residuals.json` by the broker only; `anima.py` never imports it; `SCHEMA_VERSION = 1`, `COMPARISON_VERSION = 2` since aligning `composites.stability` to the 4 orthogonal Stage-2 channels excluding `eeg_delta_power`) tracks Welford-then-EW baselines (`DEFAULT_MIN_SAMPLES = 43,200` / ~24h diurnal warm-up, `DEFAULT_WINDOW_SAMPLES = 302,400` / ~7d horizon at 2s broker ticks) with a 60-tick deferred identical-value frozen guard on physical I2C channels.
 
 - **Explicit operator cutover & self-gating latch (`ANIMA_SENSOR_RESIDUALS_MODE`, default `"shadow"`):** Defaults to `"shadow"` (`authority: "shadow_observation_only"`, `moves_no_gate: true`) so deploys and restores where `anima.env` has not opted in never change sensing silently. Setting `ANIMA_SENSOR_RESIDUALS_MODE=auto` in `~/.anima/anima.env` promotes and latches Stage 2 (`authority: "broker_self_relative_residuals"`, `moves_no_gate: false`) once `observed_ticks >= 345,600`, `ambient_temp_c` and simultaneous 3-of-4 Stage-2 stability channels have `>= 302,400` warm ticks with non-degenerate variance (`> 1e-6`), and paired correlations vs smoothed legacy anima align (`warmth r > 0`, `stability r < 0`). `"stage2"` forces Stage 2 immediately (including during warmup); setting `"shadow"` and restarting `anima-broker` rolls back cleanly without resetting baselines.
 - **Stage-2 sensing (`anima.py` when broker/SHM supplies `sensor_residuals`):**

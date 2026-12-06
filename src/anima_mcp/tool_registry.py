@@ -1189,9 +1189,15 @@ def get_fastmcp() -> "FastMCP":
                 "ANIMA_OAUTH_RESOURCE_URL",
                 oauth_issuer_url.rstrip("/") + "/mcp/",
             )
+            # AnimaOAuthProvider is a single-server AS+RS issuing opaque tokens
+            # solely for this MCP endpoint; refreshed tokens (exchange_refresh_token)
+            # and clients omitting RFC 8707 `resource` carry AccessToken.resource=None
+            # (1,364/1,366 live tokens in oauth.db), which BearerAuthBackend would
+            # reject if validate_token_resource=True.
             auth_settings = AuthSettings(
                 issuer_url=oauth_issuer_url,
                 resource_server_url=oauth_resource_url,
+                validate_token_resource=False,
             )
             print(
                 f"[FastMCP] OAuth 2.1 enabled (issuer: {oauth_issuer_url}, "

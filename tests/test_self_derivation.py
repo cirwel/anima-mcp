@@ -182,20 +182,48 @@ class TestRefusal:
         assert "CURIOSITY_PIVOT_resonance" in th
 
     def test_an_era_examined_and_failed_loses_its_pivot(self, tmp_path, cfg):
-        """Geometric-shaped pieces (too short to deplete): the old pivot was
-        re-checked against current evidence and failed — it stops steering."""
+        """Pinned/degenerate pieces that cannot separate exhausted from
+        unfinished fail verification — both pivot and floor stop steering."""
         data = _saved(cfg)
         data["nervous_system"]["drawing_thresholds"] = {
-            "CURIOSITY_PIVOT_geometric": 0.45}
+            "CURIOSITY_PIVOT_geometric": 0.45,
+            "CURIOSITY_FLOOR_geometric": 0.42,
+        }
         Path(cfg).write_text(json.dumps(data))
+        rebase_dt = datetime.fromisoformat("2026-11-16T00:00:00")
+        base_override = max(datetime.now() - timedelta(days=10), rebase_dt + timedelta(days=1))
         db = _make_db(tmp_path, eras={
             "resonance": (30, 20, 100, 0.458, 0.06),
-            "geometric": (40, 15, 5, 0.458, 0.06)})
+            "geometric": (40, 15, 5, 0.458, 0.06)}, clarity_base=base_override)
         entry = sd.apply(sd.compute(str(db)))
         th = _saved(cfg)["nervous_system"]["drawing_thresholds"]
         assert "CURIOSITY_PIVOT_geometric" not in th
+        assert "CURIOSITY_FLOOR_geometric" not in th
         assert "CURIOSITY_PIVOT_resonance" in th
         assert entry["changes"]["CURIOSITY_PIVOT_geometric"]["new"] is None
+        assert entry["changes"]["CURIOSITY_FLOOR_geometric"]["new"] is None
+
+    def test_an_era_with_insufficient_pieces_for_floor_keeps_existing_keys(
+        self, tmp_path, cfg
+    ):
+        """2 long field pieces (120 intervals, < 20 pieces) are insufficient
+        per-piece evidence rather than a failed calibration — existing field
+        pivot and floor must remain intact."""
+        data = _saved(cfg)
+        data["nervous_system"]["drawing_thresholds"] = {
+            "CURIOSITY_PIVOT_field": 0.3094,
+            "CURIOSITY_FLOOR_field": 0.4201,
+        }
+        Path(cfg).write_text(json.dumps(data))
+        db = _make_db(tmp_path, eras={
+            "resonance": (30, 20, 100, 0.458, 0.06),
+            "field": (2, 60, 9, 0.31, 0.05),
+        })
+        sd.apply(sd.compute(str(db)))
+        th = _saved(cfg)["nervous_system"]["drawing_thresholds"]
+        assert th["CURIOSITY_PIVOT_field"] == 0.3094
+        assert th["CURIOSITY_FLOOR_field"] == 0.4201
+        assert "CURIOSITY_PIVOT_resonance" in th
 
     def test_a_refusing_family_keeps_what_it_had(self, tmp_path, cfg):
         """Coverage derives; curiosity refuses (too few samples). The pivot an
@@ -230,10 +258,13 @@ class TestMerge:
 
     def test_curiosity_merge_preserves_coverage_and_drops_stale_pivots(self):
         out = merge_curiosity({"COVERAGE_DENSE_BELOW": 0.55,
-                               "CURIOSITY_PIVOT_retired": 0.3},
-                              {"CURIOSITY_PIVOT_resonance": 0.46})
+                               "CURIOSITY_PIVOT_retired": 0.3,
+                               "CURIOSITY_FLOOR_retired": 0.85},
+                              {"CURIOSITY_PIVOT_resonance": 0.46,
+                               "CURIOSITY_FLOOR_field": 0.42})
         assert out == {"COVERAGE_DENSE_BELOW": 0.55,
-                       "CURIOSITY_PIVOT_resonance": 0.46}
+                       "CURIOSITY_PIVOT_resonance": 0.46,
+                       "CURIOSITY_FLOOR_field": 0.42}
 
     def test_coverage_script_no_longer_erases_pivots(self, tmp_path):
         """Regression: derive_drawing_thresholds.py --apply replaced
@@ -321,10 +352,12 @@ class TestCadenceAndRecord:
         line = sd.describe({"outcome": "applied", "changes": {
             "COVERAGE_DENSE_BELOW": {"old": None, "new": 0.5512},
             "CURIOSITY_PIVOT_resonance": {"old": 0.44, "new": 0.46},
+            "CURIOSITY_FLOOR_field": {"old": None, "new": 0.4201},
         }})
         assert line.startswith("i re-read my own drawings")
         assert "'dense' begins (built-in → 0.55)" in line
         assert "resonance" in line
+        assert "curiosity counts as spent in field" in line
 
     def test_describe_survives_a_hand_edited_value(self):
         line = sd.describe({"outcome": "applied", "changes": {

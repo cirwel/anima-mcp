@@ -37,7 +37,11 @@ from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
 from .atomic_write import atomic_json_write
 
 SCHEMA_VERSION = 1
-COMPARISON_VERSION = 1
+# v2: stability composite narrowed from 5 channels to the 4 orthogonal Stage-2
+# channels (excluding eeg_delta_power). Bumping COMPARISON_VERSION preserves all
+# per-channel Welford/EW baselines while resetting 5-channel correlations,
+# occupancy histograms, and any Stage-2 latch earned under v1 evidence.
+COMPARISON_VERSION = 2
 AUTHORITY = "shadow_observation_only"
 MOVES_NO_GATE = True
 STAGE2_AUTHORITY = "broker_self_relative_residuals"
@@ -93,17 +97,19 @@ STABILITY_CHANNELS = (
     "humidity_pct",
     "pressure_hpa",
     "memory_percent",
+    "eeg_theta_power",
+)
+STAGE2_STABILITY_CHANNELS = STABILITY_CHANNELS
+STABILITY_EXCLUDED_CHANNELS = (
+    "disk_percent",
     "eeg_delta_power",
-    "eeg_theta_power",
 )
-STAGE2_STABILITY_CHANNELS = (
-    "humidity_pct",
-    "pressure_hpa",
-    "memory_percent",
-    "eeg_theta_power",
-)
+STABILITY_EXCLUDED_REASONS: Dict[str, str] = {
+    "disk_percent": "monotonic non-stationary fill",
+    "eeg_delta_power": "aliases cpu_percent and cpu_temp_c (#175)",
+}
 STABILITY_OVERLAP_NOTE = (
-    "eeg_delta_power partially derives from cpu_percent and cpu_temp_c"
+    "eeg_delta_power excluded: partially derives from cpu_percent and cpu_temp_c (#175)"
 )
 
 
@@ -191,7 +197,7 @@ CHANNEL_SPECS: Tuple[ChannelSpec, ...] = (
         transform="identity",
         min_sigma=0.03,
         physical_frozen_guard=False,
-        composite="stability",
+        composite=None,
     ),
     ChannelSpec(
         name="eeg_theta_power",
@@ -994,7 +1000,8 @@ class SensorResidualTracker:
                 "note": "de-aliases cpu_temp_c from ambient_temp_c (#79)",
             }
 
-        # Stability composite: multi-channel deviation magnitude, disk excluded
+        # Stability composite: 4 orthogonal channels matching Stage-2 _sense_stability
+        # (disk_percent and eeg_delta_power excluded)
         contributors = []
         abs_zs = []
         for ch_name in STABILITY_CHANNELS:
@@ -1016,7 +1023,8 @@ class SensorResidualTracker:
                 "contributor_count": len(contributors),
                 "expected_contributors": len(STABILITY_CHANNELS),
                 "min_contributors": STABILITY_MIN_CONTRIBUTORS,
-                "excluded_channels": ["disk_percent"],
+                "excluded_channels": list(STABILITY_EXCLUDED_CHANNELS),
+                "excluded_reasons": dict(STABILITY_EXCLUDED_REASONS),
                 "overlap_note": STABILITY_OVERLAP_NOTE,
             }
         else:
@@ -1030,7 +1038,8 @@ class SensorResidualTracker:
                 "contributor_count": len(contributors),
                 "expected_contributors": len(STABILITY_CHANNELS),
                 "min_contributors": STABILITY_MIN_CONTRIBUTORS,
-                "excluded_channels": ["disk_percent"],
+                "excluded_channels": list(STABILITY_EXCLUDED_CHANNELS),
+                "excluded_reasons": dict(STABILITY_EXCLUDED_REASONS),
                 "overlap_note": STABILITY_OVERLAP_NOTE,
             }
 
