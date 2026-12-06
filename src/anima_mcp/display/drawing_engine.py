@@ -42,11 +42,14 @@ from .drawing_state import (  # noqa: F401
     SETTLED_SMOOTH_WINDOW,
     SETTLED_STREAK_SAMPLES,
     TRAJECTORY_SAMPLE_INTERVAL,
+    _DEFAULT_COMPOSITION_FLOOR,
     _DEFAULT_COVERAGE_CUTS,
     _DEFAULT_CURIOSITY_PIVOT,
+    _DEFAULT_EXHAUSTION_FLOOR,
     _EARNED_COMPLETION_REASONS,
     _EISV_PARAMS,
     _coverage_cuts,
+    _curiosity_floors,
     _curiosity_pivot,
     _get_drawing_bridge,
     curiosity_drain,
@@ -943,7 +946,9 @@ class DrawingEngine:
             "arc_phase": state.arc_phase,
             "i_momentum": round(state.i_momentum, 4),
             "coherence_settled": state.coherence_settled(),
-            "attention_exhausted": state.attention_exhausted(),
+            "attention_exhausted": state.attention_exhausted(
+                self.active_era.name if self.active_era else None
+            ),
             "narrative_complete": state.narrative_complete(self.canvas),
             "compositional_satisfaction": round(self.canvas.compositional_satisfaction(), 3),
         }

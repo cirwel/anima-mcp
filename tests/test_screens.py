@@ -1259,7 +1259,11 @@ class TestNotepadGovernanceDisplay:
         cached_before = screen_renderer._canvas._cached_image.copy()
         screen_renderer._apply_governance_verdict({"action": "proceed", "source": "local"})
         screen_renderer._render_notepad(make_anima())
-        assert list(screen_renderer._canvas._cached_image.getdata()) == list(cached_before.getdata())
+        def _pixels(img):
+            fn = getattr(img, "get_flattened_data", None) or img.getdata
+            return list(fn())
+
+        assert _pixels(screen_renderer._canvas._cached_image) == _pixels(cached_before)
 
     def test_unitares_pause_stops_drawing_and_says_so(self, screen_renderer, monkeypatch):
         from conftest import make_anima

@@ -862,9 +862,10 @@ class DrawingState:
         variance = sum((c - mean_C)**2 for c in recent) / len(recent)
         return mean_C > 0.6 and variance < 0.015
 
-    def attention_exhausted(self) -> bool:
+    def attention_exhausted(self, era: Optional[str] = None) -> bool:
         """True when curiosity depleted AND either disengaged or fatigued."""
-        return self.curiosity < 0.15 and (
+        _, exhaustion_floor = _curiosity_floors(era)
+        return self.curiosity < exhaustion_floor and (
             self.engagement < 0.3 or self.fatigue > 0.8
         )
 
@@ -876,7 +877,8 @@ class DrawingState:
           Earned — the drawing reached its own resolution:
             "earned_coherence"    — coherence settled and attention exhausted
             "earned_composition"  — compositional satisfaction > 0.7 and
-                                    curiosity < 0.2
+                                    curiosity below this era's floor
+                                    (CURIOSITY_FLOOR_<era>, default 0.2)
 
           Already_closing — prior tick transitioned; reason was captured then.
             "already_closing"
@@ -893,14 +895,16 @@ class DrawingState:
         timeouts being promoted to "I'm pleased with this drawing" memories —
         axiom 8 (coherence masking drift) at the data layer.
         """
+        era = getattr(canvas, "_era_name", None) if canvas is not None else None
+        composition_floor, _ = _curiosity_floors(era)
         # Earned paths take priority — if an earned condition is met on the
         # same tick as a bail-out condition, call it earned.
-        if self.coherence_settled() and self.attention_exhausted():
+        if self.coherence_settled() and self.attention_exhausted(era):
             return "earned_coherence"
 
         if canvas is not None:
             satisfaction = canvas.compositional_satisfaction()
-            if satisfaction > 0.7 and self.curiosity < 0.2:
+            if satisfaction > 0.7 and self.curiosity < composition_floor:
                 return "earned_composition"
 
         if self.arc_phase == "closing":
@@ -1170,15 +1174,62 @@ def _curiosity_pivot(era: Optional[str]) -> float:
     try:
         from ..config import get_calibration
         overrides = getattr(get_calibration(), "drawing_thresholds", None) or {}
-        value = float(overrides[f"CURIOSITY_PIVOT_{era}"])
+        raw = overrides[f"CURIOSITY_PIVOT_{era}"]
+        if isinstance(raw, bool):
+            return _DEFAULT_CURIOSITY_PIVOT
+        value = float(raw)
     except Exception:
         # Missing key, unreadable config, unparseable value — all mean "this
         # deployment has not derived a pivot for this era", which is the
         # built-in, not an error worth failing a drawing over.
         return _DEFAULT_CURIOSITY_PIVOT
-    if not 0.0 < value < 1.0:
+    if not (math.isfinite(value) and 0.0 < value < 1.0):
         return _DEFAULT_CURIOSITY_PIVOT
     return value
+
+
+_DEFAULT_COMPOSITION_FLOOR = 0.2
+_DEFAULT_EXHAUSTION_FLOOR = 0.15
+
+
+def _curiosity_floors(era: Optional[str]) -> Tuple[float, float]:
+    """(composition_floor, exhaustion_floor) for `era`, calibration-overridable.
+
+    Why per-era: `curiosity_drain` steps once per mark on a ~920-mark timescale,
+    while marks-per-piece is an era property (`pointillist` ~987 marks, `field`
+    ~544 marks, whole-shape `geometric` ~65 marks). A fixed `< 0.2` sits below
+    the minimum curiosity a shorter-mark era can reach under its own median
+    coherence pivot (design invariant 1). `drawing_derivation` writes
+    `CURIOSITY_FLOOR_<era>` from the lower quartile of that era's own replayed
+    end-of-piece curiosity when `0.2` is unreachable; absent/invalid keys keep
+    the `(0.2, 0.15)` built-ins.
+
+    `exhaustion_floor` scales in depletion space `(1 - curiosity)` from `1.0`
+    (`0.85 / 0.80` of `1 - composition_floor`, floored at `0.75 * composition_floor`
+    so `0 < exhaustion_floor < composition_floor < 1` holds across all `(0, 1)`).
+    """
+    defaults = (_DEFAULT_COMPOSITION_FLOOR, _DEFAULT_EXHAUSTION_FLOOR)
+    if not era:
+        return defaults
+    try:
+        from ..config import get_calibration
+        overrides = getattr(get_calibration(), "drawing_thresholds", None) or {}
+        raw = overrides[f"CURIOSITY_FLOOR_{era}"]
+        if isinstance(raw, bool):
+            return defaults
+        comp_floor = float(raw)
+    except Exception:
+        return defaults
+    if not (math.isfinite(comp_floor) and 0.0 < comp_floor < 1.0):
+        return defaults
+    depletion_ratio = (1.0 - _DEFAULT_EXHAUSTION_FLOOR) / (
+        1.0 - _DEFAULT_COMPOSITION_FLOOR
+    )
+    exh_floor = max(
+        comp_floor * (_DEFAULT_EXHAUSTION_FLOOR / _DEFAULT_COMPOSITION_FLOOR),
+        1.0 - (1.0 - comp_floor) * depletion_ratio,
+    )
+    return comp_floor, exh_floor
 
 
 @dataclass
@@ -1308,11 +1359,14 @@ __all__ = [
     "SETTLED_SMOOTH_WINDOW",
     "SETTLED_STREAK_SAMPLES",
     "TRAJECTORY_SAMPLE_INTERVAL",
+    "_DEFAULT_COMPOSITION_FLOOR",
     "_DEFAULT_COVERAGE_CUTS",
     "_DEFAULT_CURIOSITY_PIVOT",
+    "_DEFAULT_EXHAUSTION_FLOOR",
     "_EARNED_COMPLETION_REASONS",
     "_EISV_PARAMS",
     "_coverage_cuts",
+    "_curiosity_floors",
     "_curiosity_pivot",
     "_get_canvas_path",
     "_get_drawing_bridge",

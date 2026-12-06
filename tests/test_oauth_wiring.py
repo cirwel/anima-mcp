@@ -1,5 +1,6 @@
 """Tests for OAuth wiring in tool_registry.py."""
 import os
+import warnings
 from unittest.mock import patch
 
 
@@ -22,11 +23,19 @@ class TestOAuthWiring:
             "ANIMA_OAUTH_ISSUER_URL": "https://lumen.example.com",
             "ANIMA_OAUTH_SECRET": "test-secret",
         }
-        with patch.dict(os.environ, env):
+        with patch.dict(os.environ, env), warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", DeprecationWarning)
             mcp = tr.get_fastmcp()
             if mcp:
                 assert mcp.settings.auth is not None
                 assert str(mcp.settings.auth.issuer_url) == "https://lumen.example.com/"
+                assert mcp.settings.auth.validate_token_resource is False
+                auth_deprecations = [
+                    w for w in caught
+                    if issubclass(w.category, DeprecationWarning)
+                    and "validate_token_resource" in str(w.message)
+                ]
+                assert auth_deprecations == []
 
     def test_resource_server_url_defaults_to_mcp_path(self):
         """resource_server_url must include /mcp/ so RFC 9728 metadata's

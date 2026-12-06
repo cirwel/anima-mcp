@@ -755,10 +755,10 @@ def _build_stage2_readiness(
     stability_channel_warm_count = sum(
         1 for t in stability_warm_ticks.values() if t >= required_live_warm_ticks
     )
-    # Exact tight upper bound on simultaneous 3-of-5 stability ticks:
-    # rotating 3-of-5 contributors can reach >= required_live_warm_ticks even
+    # Exact tight upper bound on simultaneous 3-of-4 stability ticks:
+    # rotating 3-of-4 contributors can reach >= required_live_warm_ticks even
     # when fewer than 3 individual channels each exceed required_live_warm_ticks,
-    # while still catching skewed totals like [306800, 306800, 300000, 0, 0].
+    # while still catching skewed totals like [306800, 306800, 300000, 0].
     stability_simultaneous_upper_bound = _max_simultaneous_k_of_n_ticks(
         list(stability_warm_ticks.values()),
         STABILITY_MIN_CONTRIBUTORS,
@@ -794,7 +794,7 @@ def _build_stage2_readiness(
         elif stability_simultaneous_upper_bound < required_live_warm_ticks:
             live_gate_status = "fail"
             live_reason = (
-                f"Live snapshot stability channels cannot reach >=7d simultaneous 3-of-5 coverage "
+                f"Live snapshot stability channels cannot reach >=7d simultaneous 3-of-4 coverage "
                 f"(pigeonhole upper bound={stability_simultaneous_upper_bound:,} < {required_live_warm_ticks:,}; "
                 f"paired stability warm ticks={stability_composite_warm_ticks:,})."
             )
@@ -802,7 +802,7 @@ def _build_stage2_readiness(
             live_gate_status = "unknown"
             live_reason = (
                 f"Channel totals do not rule out >= {required_live_warm_ticks:,} simultaneous warm ticks "
-                f"(stability 3-of-5 upper bound={stability_simultaneous_upper_bound:,}), but snapshot "
+                f"(stability 3-of-4 upper bound={stability_simultaneous_upper_bound:,}), but snapshot "
                 f"cannot prove >=7d simultaneous composite contributor overlap "
                 f"(paired composite warm ticks: warmth={warmth_composite_warm_ticks:,}, "
                 f"stability={stability_composite_warm_ticks:,} < {required_live_warm_ticks:,})."

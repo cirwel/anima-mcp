@@ -49,7 +49,11 @@ import tempfile
 from datetime import datetime
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
-from anima_mcp.drawing_derivation import derive_report, merge_curiosity  # noqa: E402
+from anima_mcp.drawing_derivation import (  # noqa: E402
+    COHERENCE_REBASED_AT,
+    derive_report,
+    merge_curiosity,
+)
 
 
 def apply_to_config(path, thresholds):
@@ -78,10 +82,24 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", required=True)
     ap.add_argument("--days", type=int, default=90)
+    ap.add_argument(
+        "--not-before",
+        default="rebased",
+        help="ISO timestamp floor for rebased eras (default: COHERENCE_REBASED_AT; 'none' reads all rows)",
+    )
     ap.add_argument("--apply", default=None, metavar="CONFIG_JSON")
     args = ap.parse_args()
 
-    report = derive_report(os.path.expanduser(args.db), days=args.days)
+    if args.not_before.strip().lower() == "none":
+        not_before = None
+    elif args.not_before == "rebased":
+        not_before = COHERENCE_REBASED_AT
+    else:
+        not_before = args.not_before
+
+    report = derive_report(
+        os.path.expanduser(args.db), days=args.days, not_before=not_before
+    )
     if not report.get("available"):
         sys.exit(f"refusing: {report.get('reason')}")
     print(f"# derived from n={report['usable_intervals']} usable "

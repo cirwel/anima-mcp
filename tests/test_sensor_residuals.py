@@ -340,9 +340,11 @@ def test_disk_percent_excluded_from_stability_and_composites(tmp_path: Path):
         auto_load=False,
     )
     _feed_varying_cycle(tracker, 10)
-    # Huge spike on disk_percent must NOT affect stability composite at all
-    snap_a = tracker.observe(_make_readings(disk_percent=42.0), now=1_800_000_000.0)
-    # Use a fresh identical tracker and inject disk_percent=99.9
+    # Huge spike on disk_percent or eeg_delta_power must NOT affect stability composite at all
+    snap_a = tracker.observe(
+        _make_readings(disk_percent=42.0, eeg_delta_power=0.75), now=1_800_000_000.0
+    )
+    # Use a fresh identical tracker and inject disk_percent=99.9 + eeg_delta_power=0.01 spike
     tracker_b = SensorResidualTracker(
         tmp_path / "sr_b.json",
         min_samples=5,
@@ -350,13 +352,21 @@ def test_disk_percent_excluded_from_stability_and_composites(tmp_path: Path):
         auto_load=False,
     )
     _feed_varying_cycle(tracker_b, 10)
-    snap_b = tracker_b.observe(_make_readings(disk_percent=99.9), now=1_800_000_000.0)
+    snap_b = tracker_b.observe(
+        _make_readings(disk_percent=99.9, eeg_delta_power=0.01), now=1_800_000_000.0
+    )
 
     assert snap_a["channels"]["disk_percent"]["non_stationary"] is True
     assert snap_b["channels"]["disk_percent"]["z"] > 10.0
-    assert snap_a["composites"]["stability"] == snap_b["composites"]["stability"]
-    assert "disk_percent" in snap_b["composites"]["stability"]["excluded_channels"]
-    assert "disk_percent" not in snap_b["composites"]["stability"]["contributors"]
+    assert abs(snap_b["channels"]["eeg_delta_power"]["z"]) > 5.0
+    stab_b = snap_b["composites"]["stability"]
+    assert snap_a["composites"]["stability"] == stab_b
+    assert stab_b["expected_contributors"] == 4
+    assert stab_b["excluded_channels"] == ["disk_percent", "eeg_delta_power"]
+    assert "cpu_percent" in stab_b["excluded_reasons"]["eeg_delta_power"]
+    assert "non-stationary" in stab_b["excluded_reasons"]["disk_percent"]
+    assert "disk_percent" not in stab_b["contributors"]
+    assert "eeg_delta_power" not in stab_b["contributors"]
 
 
 def test_stability_composite_requires_min_contributors(tmp_path: Path):
@@ -368,12 +378,13 @@ def test_stability_composite_requires_min_contributors(tmp_path: Path):
     )
     _feed_varying_cycle(tracker, 10)
 
-    # Drop 3 of the 5 stability channels -> only 2 contributors (< 3) -> insufficient
+    # Drop 2 of the 4 orthogonal stability channels -> only 2 contributors (< 3) -> insufficient
+    # (even when eeg_delta_power is warm and present!)
     snap = tracker.observe(
         _make_readings(
             humidity_pct=None,
             pressure_hpa=None,
-            eeg_delta_power=None,
+            eeg_delta_power=0.80,
             memory_percent=36.0,
             eeg_theta_power=0.18,
         ),
@@ -382,6 +393,8 @@ def test_stability_composite_requires_min_contributors(tmp_path: Path):
     stab = snap["composites"]["stability"]
     assert stab["status"] == "insufficient"
     assert stab["contributor_count"] == 2
+    assert stab["expected_contributors"] == 4
+    assert stab["excluded_channels"] == ["disk_percent", "eeg_delta_power"]
     assert stab["mean_abs_z"] is None
     assert stab["overlap_note"]
 

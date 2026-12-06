@@ -86,8 +86,12 @@ def _synthetic_rows(
         amb = 25.0 + 2.5 * w1
         cpu_t = 54.0 + 3.5 * w1 + 1.5 * w2
         if flat_stability_channels:
-            hum = 35.0
-            pres = 820.0
+            # Tiny symmetric dither during initial ticks establishes baseline n >= min_samples
+            # on physical frozen-guarded channels with exact mean (35.0, 820.0), then stays flat
+            # so every warm tick scores z == 0.0 across all 4 stability channels.
+            dither = (1e-6 if i % 2 == 0 else -1e-6) if i < 10 else 0.0
+            hum = 35.0 + dither
+            pres = 820.0 + dither
             mem = 20.0
             delta = 0.90
             theta = 0.02
@@ -373,7 +377,7 @@ def test_replay_days_window_and_production_defaults_stay_honest(tmp_path: Path):
 
 
 def test_replay_detects_degenerate_stability_variance(tmp_path: Path):
-    # All 5 stability channels completely flat -> z=0 -> stability.mean_abs_z variance == 0
+    # All 4 stability channels flat after warmup -> z=0 -> stability.mean_abs_z variance == 0
     # Use frozen_run_threshold high enough that humidity/pressure aren't frozen yet
     rows = _synthetic_rows(
         40,
@@ -651,7 +655,7 @@ def test_snapshot_sigma_floor_watch_unwarm_channel_and_small_variance(tmp_path: 
     gates_c = {g["id"]: g for g in rep_c["stage2_readiness"]["gates"]}
     assert gates_c["sigma_floor_watch_channels"]["status"] == "unknown"
 
-    # Case E: rotating 3-of-5 stability contributors (<302,400 per channel, >=302,400 composite warm) -> "pass"
+    # Case E: rotating 3-of-4 stability contributors (<302,400 per channel, >=302,400 composite warm) -> "pass"
     n_rot = 306_800
     rot_channels = {}
     for spec in CHANNEL_SPECS:
@@ -700,13 +704,14 @@ def test_snapshot_sigma_floor_watch_unwarm_channel_and_small_variance(tmp_path: 
     gates_rot = {g["id"]: g for g in rep_rot["stage2_readiness"]["gates"]}
     assert gates_rot["seven_day_live_warm_coverage"]["status"] == "pass"
 
-    # Case F: skewed 3-of-5 stability channel counts [306800, 306800, 300000, 0, 0]
+    # Case F: skewed 3-of-4 stability channel counts [306800, 306800, 300000, 0]
     # Naive sum // 3 = 304,533 >= 302,400, but exact tight bound is 300,000 < 302,400 -> "fail"
+    # (even when excluded eeg_delta_power has 350,000 warm ticks!)
     skewed_counts = {
         "humidity_pct": 306_800,
         "pressure_hpa": 306_800,
         "memory_percent": 300_000,
-        "eeg_delta_power": 0,
+        "eeg_delta_power": 350_000,
         "eeg_theta_power": 0,
     }
     skewed_channels = {}

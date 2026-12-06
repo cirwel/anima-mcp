@@ -191,11 +191,16 @@ def test_default_shadow_mode_never_auto_latches_and_auto_mode_promotes_and_rolls
     assert promo_shm["authority"] == AUTHORITY
     assert promo_shm["moves_no_gate"] is True
 
-    # Next tick SHM snapshot publishes Stage-2 authority
+    # Next tick SHM snapshot publishes Stage-2 authority and 4-channel stability composite
     snap21 = tracker.shm_snapshot(now=1042.0)
     assert snap21["stage2_active"] is True
     assert snap21["authority"] == STAGE2_AUTHORITY
     assert snap21["moves_no_gate"] is False
+    assert snap21["composites"]["stability"]["expected_contributors"] == 4
+    assert snap21["composites"]["stability"]["excluded_channels"] == [
+        "disk_percent",
+        "eeg_delta_power",
+    ]
 
     assert tracker.save(now=1042.0) is True
     detail = load_persisted_sensor_residuals(

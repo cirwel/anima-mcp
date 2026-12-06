@@ -125,16 +125,30 @@ def _coverage_outcome(report: Dict[str, Any]):
 
 
 def _curiosity_outcome(report: Dict[str, Any]):
+    from .drawing_derivation import COMPOSITION_FLOOR
+
     if not report.get("available"):
         return None, {"outcome": "refused", "reason": report.get("reason")}
     eras = report.get("eras") or {}
     if eras.get("_refused"):
         return None, {"outcome": "refused", "reason": eras["_refused"]}
     thresholds = report.get("thresholds") or {}
-    per_era = {era: (e.get("pivot") if e.get("emitted") else
-                     (e.get("reason") or (e.get("verdict") or {}).get("reason")
-                      or "not emitted"))
-               for era, e in eras.items() if isinstance(e, dict)}
+    per_era = {}
+    for era, e in eras.items():
+        if not isinstance(e, dict):
+            continue
+        if e.get("emitted"):
+            floor = e.get("floor")
+            if isinstance(floor, (int, float)) and floor > COMPOSITION_FLOOR:
+                per_era[era] = {"pivot": e.get("pivot"), "floor": floor}
+            else:
+                per_era[era] = e.get("pivot")
+        else:
+            per_era[era] = (
+                e.get("reason")
+                or (e.get("verdict") or {}).get("reason")
+                or "not emitted"
+            )
     evaluated = [era for era, e in eras.items()
                  if isinstance(e, dict) and "verdict" in e]
     if not thresholds and not evaluated:
@@ -214,6 +228,10 @@ def describe(entry: Dict[str, Any]) -> Optional[str]:
                   if k.startswith("CURIOSITY_PIVOT_"))
     if eras:
         parts.append("when a pattern counts as found in " + ", ".join(eras))
+    floor_eras = sorted(k[len("CURIOSITY_FLOOR_"):] for k in changes
+                        if k.startswith("CURIOSITY_FLOOR_"))
+    if floor_eras:
+        parts.append("when curiosity counts as spent in " + ", ".join(floor_eras))
     if not parts:
         return None
     return "i re-read my own drawings and moved " + "; ".join(parts)
