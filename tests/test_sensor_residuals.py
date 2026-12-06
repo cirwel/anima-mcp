@@ -458,17 +458,35 @@ def test_persistence_roundtrip_clock_step_and_corrupt_quarantine(tmp_path: Path)
     assert detail["snapshot_age_s"] == 0.0
     assert detail["channels"]["ambient_temp_c"]["last_valid_age_s"] == 0.0
 
-    # Bumping comparison_version keeps Welford baselines but resets comparison stats
+    # Bumping comparison_version (e.g. v1 5-channel -> v2 4-channel stability)
+    # keeps Welford baselines while resetting correlations, histograms, and any latch
+    assert COMPARISON_VERSION == 2
     saved_obj = json.loads(p.read_text())
     assert saved_obj["comparison_version"] == COMPARISON_VERSION
-    saved_obj["comparison_version"] = COMPARISON_VERSION + 1
+    saved_obj["comparison_version"] = 1
+    saved_obj["stage2_latched"] = True
+    saved_obj["stage2_active"] = True
+    saved_obj["authority"] = "broker_self_relative_residuals"
+    saved_obj["moves_no_gate"] = False
     p.write_text(json.dumps(saved_obj))
-    restarted_comp = SensorResidualTracker(p, min_samples=5, window_samples=50, auto_load=True)
-    assert restarted_comp.bands["ambient_temp_c"].mean == pytest.approx(
-        tracker.bands["ambient_temp_c"].mean
-    )
-    assert sum(restarted_comp.bands["ambient_temp_c"].z_abs_histogram.values()) == 0
-    assert restarted_comp.correlations["warmth_signed_z_vs_current_warmth"].n == 0
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("ANIMA_SENSOR_RESIDUALS_MODE", "auto")
+        restarted_comp = SensorResidualTracker(
+            p, min_samples=5, window_samples=50, auto_load=True
+        )
+        assert restarted_comp.bands["ambient_temp_c"].n == tracker.bands["ambient_temp_c"].n
+        assert restarted_comp.bands["ambient_temp_c"].mean == pytest.approx(
+            tracker.bands["ambient_temp_c"].mean
+        )
+        assert sum(restarted_comp.bands["ambient_temp_c"].z_abs_histogram.values()) == 0
+        assert restarted_comp.correlations["warmth_signed_z_vs_current_warmth"].n == 0
+        assert restarted_comp.correlations["stability_mean_abs_z_vs_current_stability"].n == 0
+        assert restarted_comp.observed_ticks == 0
+        assert restarted_comp.stage2_active is False
+    ro_v1 = load_persisted_sensor_residuals(p)
+    assert ro_v1["stage2_latched"] is False
+    assert ro_v1["stage2_active"] is False
+    assert ro_v1["observed_ticks"] == 0
 
     # Corrupt file is quarantined to .corrupt and cold-starts safely
     p.write_text("{corrupt json")

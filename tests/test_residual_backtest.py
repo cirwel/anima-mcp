@@ -545,6 +545,18 @@ def test_evaluate_snapshot_warming_and_full_7d_live(tmp_path: Path):
     override_gates = {g["id"]: g for g in override_rep["stage2_readiness"]["gates"]}
     assert override_gates["seven_day_live_warm_coverage"]["status"] == "fail"
 
+    # Legacy comparison_version=1 snapshot (5-channel stability) preserves channel n/mean/sd
+    # while resetting comparison observed_ticks and correlations so 7-day gate requires fresh v2 data
+    v1_payload = dict(full_payload, comparison_version=1)
+    v1_path = tmp_path / "v1_5ch_sr.json"
+    v1_path.write_text(json.dumps(v1_payload))
+    v1_rep = evaluate_snapshot(v1_path)
+    assert v1_rep["channels"]["ambient_temp_c"]["n"] == 350_000
+    assert v1_rep["source"]["observed_ticks"] == 0
+    assert v1_rep["comparisons"]["stability"]["n"] == 0
+    v1_gates = {g["id"]: g for g in v1_rep["stage2_readiness"]["gates"]}
+    assert v1_gates["seven_day_live_warm_coverage"]["status"] == "fail"
+
     # Corrupt/invalid schema snapshot fails cleanly without modifying file on disk
     bad_snap = tmp_path / "bad_sr.json"
     bad_snap.write_text(json.dumps({"schema_version": 999}))

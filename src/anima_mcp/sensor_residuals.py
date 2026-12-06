@@ -37,7 +37,11 @@ from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
 from .atomic_write import atomic_json_write
 
 SCHEMA_VERSION = 1
-COMPARISON_VERSION = 1
+# v2: stability composite narrowed from 5 channels to the 4 orthogonal Stage-2
+# channels (excluding eeg_delta_power). Bumping COMPARISON_VERSION preserves all
+# per-channel Welford/EW baselines while resetting 5-channel correlations,
+# occupancy histograms, and any Stage-2 latch earned under v1 evidence.
+COMPARISON_VERSION = 2
 AUTHORITY = "shadow_observation_only"
 MOVES_NO_GATE = True
 STAGE2_AUTHORITY = "broker_self_relative_residuals"

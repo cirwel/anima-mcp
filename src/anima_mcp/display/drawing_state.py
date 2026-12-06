@@ -1190,6 +1190,10 @@ def _curiosity_pivot(era: Optional[str]) -> float:
 
 _DEFAULT_COMPOSITION_FLOOR = 0.2
 _DEFAULT_EXHAUSTION_FLOOR = 0.15
+# Majority of starting curiosity (1.0) must be spent before a piece can claim
+# curiosity exhaustion/composition resolution; prevents high floors (e.g. ~0.91
+# on ~65-stamp geometric fatigue bail-outs) from fabricating pride memories.
+_MAX_LEARNED_COMPOSITION_FLOOR = 0.5
 
 
 def _curiosity_floors(era: Optional[str]) -> Tuple[float, float]:
@@ -1198,15 +1202,15 @@ def _curiosity_floors(era: Optional[str]) -> Tuple[float, float]:
     Why per-era: `curiosity_drain` steps once per mark on a ~920-mark timescale,
     while marks-per-piece is an era property (`pointillist` ~987 marks, `field`
     ~544 marks, whole-shape `geometric` ~65 marks). A fixed `< 0.2` sits below
-    the minimum curiosity a shorter-mark era can reach under its own median
-    coherence pivot (design invariant 1). `drawing_derivation` writes
+    the minimum curiosity a shorter-mark era like `field` can reach under its own
+    median coherence pivot (design invariant 1). `drawing_derivation` writes
     `CURIOSITY_FLOOR_<era>` from the lower quartile of that era's own replayed
-    end-of-piece curiosity when `0.2` is unreachable; absent/invalid keys keep
-    the `(0.2, 0.15)` built-ins.
+    end-of-piece curiosity when `0.2` is unreachable and at least half of
+    starting curiosity is spent (`< 0.5`); absent/invalid keys keep `(0.2, 0.15)`.
 
     `exhaustion_floor` scales in depletion space `(1 - curiosity)` from `1.0`
     (`0.85 / 0.80` of `1 - composition_floor`, floored at `0.75 * composition_floor`
-    so `0 < exhaustion_floor < composition_floor < 1` holds across all `(0, 1)`).
+    so `0 < exhaustion_floor < composition_floor < 0.5` holds across `(0, 0.5)`).
     """
     defaults = (_DEFAULT_COMPOSITION_FLOOR, _DEFAULT_EXHAUSTION_FLOOR)
     if not era:
@@ -1220,7 +1224,7 @@ def _curiosity_floors(era: Optional[str]) -> Tuple[float, float]:
         comp_floor = float(raw)
     except Exception:
         return defaults
-    if not (math.isfinite(comp_floor) and 0.0 < comp_floor < 1.0):
+    if not (math.isfinite(comp_floor) and 0.0 < comp_floor < _MAX_LEARNED_COMPOSITION_FLOOR):
         return defaults
     depletion_ratio = (1.0 - _DEFAULT_EXHAUSTION_FLOOR) / (
         1.0 - _DEFAULT_COMPOSITION_FLOOR

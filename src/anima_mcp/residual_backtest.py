@@ -1446,9 +1446,12 @@ def evaluate_snapshot(
     )
 
     restore_comparison = raw.get("comparison_version") == COMPARISON_VERSION
-    try:
-        observed_ticks = max(0, int(raw.get("observed_ticks", 0)))
-    except (TypeError, ValueError):
+    if restore_comparison:
+        try:
+            observed_ticks = max(0, int(raw.get("observed_ticks", 0)))
+        except (TypeError, ValueError):
+            observed_ticks = 0
+    else:
         observed_ticks = 0
 
     saved_at = _finite_float(raw.get("saved_at"))

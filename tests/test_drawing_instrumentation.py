@@ -484,6 +484,31 @@ class TestNoGateMoved:
     def test_sample_interval_does_not_gate_drawing(self):
         assert TRAJECTORY_SAMPLE_INTERVAL == 300.0
 
+    def test_high_curiosity_floor_cannot_relabel_fatigue_bailout_as_earned(
+        self, monkeypatch
+    ):
+        """Whole-shape geometric stamps end via bailout_fatigue (~70 marks, ~92%
+        curiosity remaining). Even if calibration carries CURIOSITY_FLOOR_geometric
+        >= 0.5, _curiosity_floors rejects it so fatigue bail-outs never become
+        earned_composition pride memories (Axiom 8)."""
+        import anima_mcp.config as config_mod
+
+        class _Cal:
+            drawing_thresholds = {"CURIOSITY_FLOOR_geometric": 0.91}
+
+        monkeypatch.setattr(config_mod, "get_calibration", lambda: _Cal())
+        canvas = CanvasState()
+        canvas._era_name = "geometric"
+        for qx in (40, 180):
+            for qy in (40, 180):
+                for dx in range(36):
+                    for dy in range(36):
+                        canvas.draw_pixel(qx + dx, qy + dy, (200, 120, 60))
+        st = DrawingState()
+        st.curiosity = 0.90
+        st.fatigue = 0.95
+        assert st.completion_reason(canvas) == "bailout_fatigue"
+
 
 class TestDensityGridSurvivesRestart:
     """density_grid is derived from pixels and was not persisted.

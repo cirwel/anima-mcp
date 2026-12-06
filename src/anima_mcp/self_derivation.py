@@ -149,8 +149,12 @@ def _curiosity_outcome(report: Dict[str, Any]):
                 or (e.get("verdict") or {}).get("reason")
                 or "not emitted"
             )
-    evaluated = [era for era, e in eras.items()
-                 if isinstance(e, dict) and "verdict" in e]
+    evaluated = [
+        era for era, e in eras.items()
+        if isinstance(e, dict)
+        and "verdict" in e
+        and not e.get("insufficient_evidence")
+    ]
     if not thresholds and not evaluated:
         return None, {"outcome": "refused", "per_era": per_era,
                       "reason": "no era produced a verifiable pivot"}

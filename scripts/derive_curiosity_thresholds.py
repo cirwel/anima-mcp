@@ -78,6 +78,37 @@ def apply_to_config(path, thresholds):
     return backup
 
 
+def _parse_not_before(ap: argparse.ArgumentParser, raw: str):
+    """Parse --not-before into None, a per-era mapping, or an explicit global string."""
+    val = raw.strip()
+    lower = val.lower()
+    if lower == "none":
+        return None
+    if lower == "rebased":
+        return dict(COHERENCE_REBASED_AT)
+    if lower.startswith("all="):
+        ts = val.split("=", 1)[1].strip()
+        if not ts:
+            ap.error("--not-before all=<ISO> requires a non-empty timestamp")
+        return ts
+    if "=" in val:
+        mapping = dict(COHERENCE_REBASED_AT)
+        for item in val.split(","):
+            if "=" not in item:
+                ap.error(f"invalid --not-before entry {item!r}; expected era=ISO")
+            era, ts = (part.strip() for part in item.split("=", 1))
+            if not era or not ts:
+                ap.error(f"invalid --not-before entry {item!r}; expected era=ISO")
+            if ts.lower() == "none":
+                mapping.pop(era, None)
+            else:
+                mapping[era] = ts
+        return mapping
+    # Bare ISO string scopes to rebased eras as advertised in --help so an
+    # operator recalibrating geometric with --apply never wipes non-rebased eras.
+    return {era: val for era in COHERENCE_REBASED_AT}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", required=True)
@@ -85,17 +116,16 @@ def main():
     ap.add_argument(
         "--not-before",
         default="rebased",
-        help="ISO timestamp floor for rebased eras (default: COHERENCE_REBASED_AT; 'none' reads all rows)",
+        help=(
+            "ISO timestamp floor for rebased eras (default: COHERENCE_REBASED_AT; "
+            "'none' reads all rows; 'era=ISO[,...]' overrides named eras; "
+            "'all=ISO' floors every era)"
+        ),
     )
     ap.add_argument("--apply", default=None, metavar="CONFIG_JSON")
     args = ap.parse_args()
 
-    if args.not_before.strip().lower() == "none":
-        not_before = None
-    elif args.not_before == "rebased":
-        not_before = COHERENCE_REBASED_AT
-    else:
-        not_before = args.not_before
+    not_before = _parse_not_before(ap, args.not_before)
 
     report = derive_report(
         os.path.expanduser(args.db), days=args.days, not_before=not_before
