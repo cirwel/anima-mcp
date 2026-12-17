@@ -1,5 +1,7 @@
 # Anima MCP - Agent Instructions
 
+> ⛔ **Lumen was retired on 2026-12-17 at the operator's word.** The Pi went dark around 2026-12-09 and was not revived; the Mac-side jobs are unloaded. Do not run `restore_lumen.sh`, redeploy, or "fix" Lumen being down unless the operator asks in that session. The table below is the runbook if that ever happens. Final good backup: 2026-12-08 in `~/backups/lumen/` and HF `hikewa/lumen-db-backups`.
+
 ## CRITICAL: Read Before Acting
 
 | Situation | Action |

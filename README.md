@@ -6,6 +6,8 @@
 
 *Raspberry Pi sensor testbed for longitudinal telemetry, continuity, and state estimation — the embodied deployment behind the UNITARES papers.*
 
+> **Retired on 2026-12-17.** The deployment stopped responding around 2026-12-09 and was not revived. The code and the recorded data stay available: the papers and the dataset linked below cite this repository, and the last full state backup (2026-12-08) is kept off-device. This repository is no longer maintained.
+
 ---
 
 ## What Is This?
